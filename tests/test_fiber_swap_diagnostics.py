@@ -271,6 +271,83 @@ def test_direct_link_diagnostic_is_bounded_and_does_not_assign_endpoint_blame(mo
     assert '"active": false' in diagnostic["evidence"][-1]
 
 
+@pytest.mark.parametrize("track_fails", [False, True])
+def test_direct_payment_rejection_collects_evidence_without_replaying(monkeypatch, track_fails):
+    config = SimpleNamespace(
+        amount_sats=100, lnd_network="testnet", fiber_swap_lnd_pubkey="remote",
+        max_cch_fee_sats=100, lnd_fee_limit_sats=10, payment_timeout=120,
+        command_timeout=60,
+    )
+    payment_hash = "0x" + "12" * 32
+    order = {
+        "status": "Pending", "direction": "btc-to-ckb", "network": "testnet",
+        "payment_hash": payment_hash, "incoming_invoice": "lightning-invoice",
+        "outgoing_pay_req": "fiber-invoice", "fee_sats": "0x64", "amount_sats": "0xc8",
+    }
+    monkeypatch.setattr(smoke, "fiber_balances", lambda _: {"Bottle": 1000})
+    monkeypatch.setattr(smoke, "lnd_balances", lambda _: {"lnd-d spendable": 1000})
+    monkeypatch.setattr(smoke, "lnd_outgoing_chan_id", lambda _: "42")
+    monkeypatch.setattr(smoke, "create_fiber_invoice", lambda *_: ("fiber-invoice", payment_hash))
+    calls = []
+
+    def api(_config, method, path, _payload):
+        calls.append((method, path))
+        return order
+
+    original = AssertionError("Payment status: FAILED, reason: FAILURE_REASON_INCORRECT_PAYMENT_DETAILS")
+
+    def pay(_config, args, timeout):
+        calls.append((args[0], timeout))
+        with failure_phase("local-lnd:payinvoice"):
+            raise original
+
+    def lncli(_config, args, timeout=None):
+        calls.append((args[0], timeout))
+        if args[0] == "decodepayreq":
+            return {
+                "destination": "remote", "num_satoshis": "200",
+                "payment_hash": payment_hash, "cltv_expiry": "36",
+            }
+        assert args == ["trackpayment", "--json", payment_hash[2:]]
+        if track_fails:
+            raise AssertionError("raw output must not appear")
+        return {
+            "status": "FAILED", "failure_reason": "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS",
+            "payment_preimage": "preimage-must-not-appear", "htlcs": [{
+                "failure": {"code": "INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS", "height": 200,
+                            "failure_source_index": 1},
+                "route": {"total_time_lock": 235, "hops": [{"expiry": 235}]},
+            }],
+        }
+
+    monkeypatch.setattr(smoke, "api_json", api)
+    monkeypatch.setattr(smoke, "fiber_swap_lncli_raw", pay)
+    monkeypatch.setattr(smoke, "fiber_swap_lncli_json", lncli)
+    with pytest.raises(AssertionError) as caught:
+        smoke.run_flow_1_btc_to_cwbtc(config)
+
+    assert caught.value is original
+    diagnostic = smoke.build_fiber_swap_failure_diagnostic(config, original)
+    assert diagnostic["scope"] == "lightning-payment"
+    assert diagnostic["phase"] == "local-lnd:payinvoice"
+    assert json.loads(diagnostic["evidence"][0]) == {
+        "payment_hash": payment_hash, "invoice_min_final_cltv_delta": "36",
+    }
+    assert calls == [
+        ("POST", "/api/swap/btc-to-ckb"), ("decodepayreq", None),
+        ("payinvoice", 150), ("trackpayment", 5),
+    ]
+    evidence = diagnostic["evidence"][1]
+    if track_fails:
+        assert evidence == "LND trackpayment unavailable: AssertionError"
+    else:
+        assert json.loads(evidence.removeprefix("LND terminal payment: "))["failed_htlcs"] == [{
+            "code": "INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS", "failure_source_index": 1,
+            "reported_failure_height": 200, "final_hop_expiry": 235,
+            "route_total_time_lock": 235,
+        }]
+
+
 def test_direct_entry_emits_diagnostic_and_keeps_original_pytest_failure(monkeypatch, tmp_path):
     output = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))

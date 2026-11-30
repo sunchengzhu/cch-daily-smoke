@@ -1070,6 +1070,7 @@ def decode_lnd_invoice(config: FiberSwapSmokeConfig, pay_req: str):
         "amount": int(decoded["num_satoshis"]),
         "payment_hash": canonical_hash(decoded["payment_hash"]),
         "route_hints": decoded.get("route_hints", []),
+        "cltv_expiry": decoded.get("cltv_expiry"),
     }
 
 
@@ -1430,6 +1431,11 @@ def run_flow_1_btc_to_cwbtc(config: FiberSwapSmokeConfig):
         )
     except AssertionError as exc:
         if "command timed out" not in str(exc):
+            if "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS" in str(exc):
+                exc.smoke_rejected_payment = {
+                    "payment_hash": payment_hash,
+                    "invoice_min_final_cltv_delta": decoded.get("cltv_expiry"),
+                }
             raise
         print(
             "lncli response timed out after payment submission; reconciling "
@@ -1754,6 +1760,36 @@ def _run_direct_smoke(config: FiberSwapSmokeConfig, started_at: float):
     )
 
 
+def direct_payment_rejection_evidence(config, payment_hash: str) -> str:
+    """Read the terminal LND attempt without submitting another payment."""
+
+    try:
+        payment = fiber_swap_lncli_json(
+            config, ["trackpayment", "--json", payment_hash.removeprefix("0x")], timeout=5
+        )
+        attempts = []
+        for attempt in payment.get("htlcs", [])[-5:]:
+            failure = attempt.get("failure")
+            if not failure:
+                continue
+            route = attempt.get("route") or {}
+            hops = route.get("hops", [])
+            attempts.append({
+                "code": failure.get("code"),
+                "failure_source_index": failure.get("failure_source_index"),
+                "reported_failure_height": failure.get("height"),
+                "final_hop_expiry": hops[-1].get("expiry") if hops else None,
+                "route_total_time_lock": route.get("total_time_lock"),
+            })
+        return "LND terminal payment: " + json.dumps({
+            "status": payment.get("status"),
+            "failure_reason": payment.get("failure_reason"),
+            "failed_htlcs": attempts,
+        }, sort_keys=True)
+    except (Exception, pytest.fail.Exception) as error:
+        return f"LND trackpayment unavailable: {type(error).__name__}"
+
+
 def build_fiber_swap_failure_diagnostic(config, error: BaseException) -> dict:
     """Name the observed operation; do not infer remote blame from a timeout."""
 
@@ -1872,6 +1908,18 @@ def build_fiber_swap_failure_diagnostic(config, error: BaseException) -> dict:
             summary="Local Fiber RPC or Fiber channel preflight failed.",
             fiberswap_assessment="No remote FiberSwap fault established by this local check.",
             next_action="Check the local Fiber node RPC, authentication, channel and peer state before remote escalation.",
+        )
+    elif phase == "local-lnd:payinvoice" and getattr(error, "smoke_rejected_payment", None):
+        context = error.smoke_rejected_payment
+        diagnostic.update(
+            scope="lightning-payment",
+            summary="LND reported incorrect payment details for the direct Lightning payment.",
+            evidence=[
+                json.dumps(context, sort_keys=True),
+                direct_payment_rejection_evidence(config, context["payment_hash"]),
+            ],
+            fiberswap_assessment="The Lightning failure code does not identify the invoice rejection reason.",
+            next_action="Compare the reported failure height and final HTLC expiry with the invoice CLTV; correlate the hash with the receiving LND invoice logs.",
         )
     elif phase == "preflight.local-lnd" or phase.startswith("local-lnd:"):
         diagnostic.update(
