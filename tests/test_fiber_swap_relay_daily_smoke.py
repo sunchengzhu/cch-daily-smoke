@@ -131,6 +131,59 @@ class RelayChannelInactive(AssertionError):
     """An existing first-hop channel is inactive; the cause is not yet known."""
 
 
+def wait_relay_lnd_ready(config: RelayFiberSwapSmokeConfig) -> str:
+    """Wait for the local LND to report both chain and graph synchronization."""
+    timeout = config.wait_timeout
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    waiting = False
+    while remaining > 0:
+        info = fiber_swap_lncli_json(
+            config, ["getinfo"], timeout=min(config.command_timeout, remaining)
+        )
+        pubkey = info["identity_pubkey"]
+        if config.lnd_d_pubkey:
+            assert pubkey == config.lnd_d_pubkey, (
+                f"{config.lnd_container} identity mismatch: expected "
+                f"{config.lnd_d_pubkey}, got {pubkey}"
+            )
+        chain_synced = info.get("synced_to_chain")
+        graph_synced = info.get("synced_to_graph")
+        if chain_synced is True and graph_synced is True:
+            if waiting:
+                print(
+                    f"{config.lnd_container} synced to chain and graph; "
+                    "continuing relay preflight.",
+                    flush=True,
+                )
+            return pubkey
+
+        status = (
+            f"synced_to_chain={chain_synced}, synced_to_graph={graph_synced}, "
+            f"block_height={info.get('block_height')}"
+        )
+        if not isinstance(chain_synced, bool) or not isinstance(graph_synced, bool):
+            raise AssertionError(
+                f"{config.lnd_container} getinfo has invalid sync status: {status}"
+            )
+        if not waiting:
+            print(
+                f"Waiting up to {timeout}s for {config.lnd_container} to sync: {status}",
+                flush=True,
+            )
+            waiting = True
+
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
+            remaining = deadline - time.monotonic()
+
+    raise EnvironmentUnavailable(
+        f"{config.lnd_container} did not sync to chain and graph within {timeout}s; "
+        f"last getinfo: {status}"
+    )
+
+
 def reconnect_inactive_relay(config):
     """Only repair a disconnected peer for the existing pinned channel."""
     try:
@@ -1056,6 +1109,11 @@ def collect_relay_failure_diagnostic(config, error):
     if config is None:
         diagnostic["next_action"] = "Correct the reported smoke configuration before rerunning."
         return diagnostic
+    if stage == "preflight.local-lnd" and isinstance(error, EnvironmentUnavailable):
+        diagnostic["next_action"] = (
+            f"Check {config.lnd_container} getinfo and logs for chain or graph sync "
+            "errors, and verify its Bitcoin backend is current."
+        )
 
     probes = (
         ("peers", ["listpeers"]),
@@ -1223,12 +1281,7 @@ def _run_relay_smoke(config: RelayFiberSwapSmokeConfig, started_at: float):
     """Run the relay scenario; separated so the entry point can classify faults."""
 
     with failure_phase("preflight.local-lnd"):
-        info = fiber_swap_lncli_json(config, ["getinfo"])
-        local_lnd_pubkey = info["identity_pubkey"]
-        if config.lnd_d_pubkey:
-            assert local_lnd_pubkey == config.lnd_d_pubkey
-        assert info.get("synced_to_chain") is True
-        assert info.get("synced_to_graph") is True
+        local_lnd_pubkey = wait_relay_lnd_ready(config)
     with failure_phase("preflight.fiber-link"):
         fiber_swap_fnn(config, ["info"])
     with failure_phase("preflight.local-relay-link"):

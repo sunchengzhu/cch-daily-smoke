@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
@@ -225,6 +226,65 @@ def fiber_swap_lncli_raw(config: FiberSwapSmokeConfig, args: list[str], timeout=
         )
 
 
+class FiberSwapRequestError(AssertionError):
+    """An API request failed, with or without a known server-side outcome."""
+
+    def __init__(self, message: str, *, outcome_unknown: bool):
+        super().__init__(message)
+        self.outcome_unknown = outcome_unknown
+
+
+class _FiberSwapConnectError(OSError):
+    """The HTTPS connection failed before this request was sent."""
+
+    def __init__(self, cause: Exception):
+        super().__init__(str(cause))
+        self.timed_out = isinstance(cause, TimeoutError)
+
+
+class _FiberSwapHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        response_timeout = self.timeout
+        try:
+            self.timeout = min(response_timeout, 10)
+            super().connect()
+            self.sock.settimeout(response_timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            raise _FiberSwapConnectError(exc) from exc
+        finally:
+            self.timeout = response_timeout
+
+
+class _FiberSwapHTTPSHandler(urllib.request.HTTPSHandler):
+    last_request: urllib.request.Request | None = None
+
+    def do_open(self, _http_class, request, **connection_options):
+        # A redirect can open a new connection after the original POST was sent.
+        self.last_request = request
+        # Retry only errors from connect(), which includes the TLS handshake.
+        # urllib closes the failed socket and creates a new connection here.
+        delays = (1, 2, None)
+        for attempt, delay in enumerate(delays, start=1):
+            try:
+                return super().do_open(
+                    _FiberSwapHTTPSConnection, request, **connection_options
+                )
+            except urllib.error.URLError as exc:
+                reason = exc.reason
+                if (
+                    delay is None
+                    or not isinstance(reason, _FiberSwapConnectError)
+                    or not reason.timed_out
+                ):
+                    raise
+                print(
+                    f"FiberSwap HTTPS connect attempt {attempt}/{len(delays)} timed out; "
+                    f"retrying in {delay}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+
+
 @failure_phase("fiberswap-api")
 def api_json(
     config: FiberSwapSmokeConfig,
@@ -246,34 +306,58 @@ def api_json(
         headers=headers,
         method=method,
     )
+    handler = _FiberSwapHTTPSHandler()
+    opener = urllib.request.build_opener(handler)
     try:
-        with urllib.request.urlopen(
+        with opener.open(
             request, timeout=config.command_timeout
         ) as response:
-            body = response.read().decode("utf-8")
+            body = response.read()
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        error = AssertionError(
-            f"FiberSwap API {method} {path} returned HTTP {exc.code}: {body}"
+        # A clear rejection of the original request needs no lookup. A proxy
+        # or server failure can leave an order behind even after returning 5xx.
+        rejected = (
+            exc.code in {400, 401, 403, 404, 405, 415, 422}
+            and handler.last_request is request
+            and exc.geturl() == request.full_url
         )
         try:
-            error.smoke_api_response = json.loads(body)
+            message = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as read_error:
+            message = f"could not read the error response: {read_error}"
+        error = FiberSwapRequestError(
+            f"FiberSwap API {method} {path} returned HTTP {exc.code}: {message}",
+            outcome_unknown=not rejected,
+        )
+        try:
+            error.smoke_api_response = json.loads(message)
         except ValueError:
             pass
         raise error from exc
     except urllib.error.URLError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} failed: {exc.reason}"
+        not_sent = (
+            isinstance(exc.reason, _FiberSwapConnectError)
+            and handler.last_request is request
+        )
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} failed: {exc.reason}",
+            outcome_unknown=not not_sent,
         ) from exc
     except TimeoutError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} timed out"
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} timed out", outcome_unknown=True
+        ) from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} failed: {exc}", outcome_unknown=True
         ) from exc
     try:
-        return json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} returned invalid JSON: {body}"
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        invalid_body = body.decode("utf-8", errors="replace")
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} returned invalid JSON: {invalid_body}",
+            outcome_unknown=True,
         ) from exc
 
 
@@ -287,10 +371,12 @@ def create_swap_order(
 
     try:
         return api_json(config, "POST", path, payload)
-    except AssertionError as post_error:
+    except FiberSwapRequestError as post_error:
+        if not post_error.outcome_unknown:
+            raise
         try:
             order = api_json(config, "GET", f"/api/order/{payment_hash}")
-        except AssertionError:
+        except FiberSwapRequestError:
             raise post_error
         print(
             "FiberSwap order POST response was ambiguous; recovered the "
@@ -984,6 +1070,7 @@ def decode_lnd_invoice(config: FiberSwapSmokeConfig, pay_req: str):
         "amount": int(decoded["num_satoshis"]),
         "payment_hash": canonical_hash(decoded["payment_hash"]),
         "route_hints": decoded.get("route_hints", []),
+        "cltv_expiry": decoded.get("cltv_expiry"),
     }
 
 
@@ -1344,6 +1431,11 @@ def run_flow_1_btc_to_cwbtc(config: FiberSwapSmokeConfig):
         )
     except AssertionError as exc:
         if "command timed out" not in str(exc):
+            if "FAILURE_REASON_INCORRECT_PAYMENT_DETAILS" in str(exc):
+                exc.smoke_rejected_payment = {
+                    "payment_hash": payment_hash,
+                    "invoice_min_final_cltv_delta": decoded.get("cltv_expiry"),
+                }
             raise
         print(
             "lncli response timed out after payment submission; reconciling "
@@ -1668,6 +1760,36 @@ def _run_direct_smoke(config: FiberSwapSmokeConfig, started_at: float):
     )
 
 
+def direct_payment_rejection_evidence(config, payment_hash: str) -> str:
+    """Read the terminal LND attempt without submitting another payment."""
+
+    try:
+        payment = fiber_swap_lncli_json(
+            config, ["trackpayment", "--json", payment_hash.removeprefix("0x")], timeout=5
+        )
+        attempts = []
+        for attempt in payment.get("htlcs", [])[-5:]:
+            failure = attempt.get("failure")
+            if not failure:
+                continue
+            route = attempt.get("route") or {}
+            hops = route.get("hops", [])
+            attempts.append({
+                "code": failure.get("code"),
+                "failure_source_index": failure.get("failure_source_index"),
+                "reported_failure_height": failure.get("height"),
+                "final_hop_expiry": hops[-1].get("expiry") if hops else None,
+                "route_total_time_lock": route.get("total_time_lock"),
+            })
+        return "LND terminal payment: " + json.dumps({
+            "status": payment.get("status"),
+            "failure_reason": payment.get("failure_reason"),
+            "failed_htlcs": attempts,
+        }, sort_keys=True)
+    except (Exception, pytest.fail.Exception) as error:
+        return f"LND trackpayment unavailable: {type(error).__name__}"
+
+
 def build_fiber_swap_failure_diagnostic(config, error: BaseException) -> dict:
     """Name the observed operation; do not infer remote blame from a timeout."""
 
@@ -1786,6 +1908,18 @@ def build_fiber_swap_failure_diagnostic(config, error: BaseException) -> dict:
             summary="Local Fiber RPC or Fiber channel preflight failed.",
             fiberswap_assessment="No remote FiberSwap fault established by this local check.",
             next_action="Check the local Fiber node RPC, authentication, channel and peer state before remote escalation.",
+        )
+    elif phase == "local-lnd:payinvoice" and getattr(error, "smoke_rejected_payment", None):
+        context = error.smoke_rejected_payment
+        diagnostic.update(
+            scope="lightning-payment",
+            summary="LND reported incorrect payment details for the direct Lightning payment.",
+            evidence=[
+                json.dumps(context, sort_keys=True),
+                direct_payment_rejection_evidence(config, context["payment_hash"]),
+            ],
+            fiberswap_assessment="The Lightning failure code does not identify the invoice rejection reason.",
+            next_action="Compare the reported failure height and final HTLC expiry with the invoice CLTV; correlate the hash with the receiving LND invoice logs.",
         )
     elif phase == "preflight.local-lnd" or phase.startswith("local-lnd:"):
         diagnostic.update(
