@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shlex
@@ -225,6 +226,46 @@ def fiber_swap_lncli_raw(config: FiberSwapSmokeConfig, args: list[str], timeout=
         )
 
 
+class _FiberSwapConnectTimeout(TimeoutError):
+    """Timeout before sending the HTTPS request to FiberSwap."""
+
+
+class _FiberSwapHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        response_timeout = self.timeout
+        try:
+            self.timeout = min(response_timeout, 10)
+            super().connect()
+        except TimeoutError as exc:
+            raise _FiberSwapConnectTimeout(str(exc)) from exc
+        finally:
+            self.timeout = response_timeout
+        self.sock.settimeout(response_timeout)
+
+
+class _FiberSwapHTTPSHandler(urllib.request.HTTPSHandler):
+    def do_open(self, _http_class, request, **connection_options):
+        # Retry only errors from connect(), which includes the TLS handshake.
+        # urllib closes the failed socket and creates a new connection here.
+        for delay in (1, 2):
+            try:
+                return super().do_open(
+                    _FiberSwapHTTPSConnection, request, **connection_options
+                )
+            except urllib.error.URLError as exc:
+                if not isinstance(exc.reason, _FiberSwapConnectTimeout):
+                    raise
+                print(
+                    "FiberSwap HTTPS connection timed out before sending the request; "
+                    f"retrying in {delay}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+        return super().do_open(
+            _FiberSwapHTTPSConnection, request, **connection_options
+        )
+
+
 @failure_phase("fiberswap-api")
 def api_json(
     config: FiberSwapSmokeConfig,
@@ -247,7 +288,8 @@ def api_json(
         method=method,
     )
     try:
-        with urllib.request.urlopen(
+        opener = urllib.request.build_opener(_FiberSwapHTTPSHandler())
+        with opener.open(
             request, timeout=config.command_timeout
         ) as response:
             body = response.read().decode("utf-8")

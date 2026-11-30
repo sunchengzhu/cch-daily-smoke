@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import urllib.error
@@ -30,7 +31,7 @@ def test_api_http_error_reports_actual_status_without_blanket_product_blame(monk
     def fail(*args, **kwargs):
         raise source
 
-    monkeypatch.setattr(smoke.urllib.request, "urlopen", fail)
+    monkeypatch.setattr(smoke.urllib.request.OpenerDirector, "open", fail)
     with pytest.raises(AssertionError) as caught:
         smoke.api_json(config, "GET", "/api/order/hash")
     diagnostic = smoke.build_fiber_swap_failure_diagnostic(config, caught.value)
@@ -50,13 +51,112 @@ def test_api_timeout_does_not_claim_remote_service_fault(monkeypatch):
     def timeout(*args, **kwargs):
         raise urllib.error.URLError("timed out")
 
-    monkeypatch.setattr(smoke.urllib.request, "urlopen", timeout)
+    monkeypatch.setattr(smoke.urllib.request.OpenerDirector, "open", timeout)
     with pytest.raises(AssertionError) as caught:
         smoke.api_json(config, "GET", "/api/order/hash")
     diagnostic = smoke.build_fiber_swap_failure_diagnostic(config, caught.value)
     assert diagnostic["scope"] == "runner-fiberswap-api"
     assert diagnostic["fiberswap_assessment"].startswith("Unknown")
     assert "network" in diagnostic["fiberswap_assessment"]
+
+
+class _TimedOutResponse(io.BytesIO):
+    def readline(self, *_args):
+        raise TimeoutError("timed out waiting for the response")
+
+
+class _FakeHTTPSocket:
+    def __init__(self, sent, response=None):
+        self.sent = sent
+        self.response = response
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def makefile(self, *_args):
+        if self.response is None:
+            return _TimedOutResponse()
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(self.response)}\r\n\r\n"
+        return io.BytesIO(header.encode() + self.response)
+
+    def close(self):
+        pass
+
+
+def test_order_post_retries_tls_handshake_timeouts(monkeypatch):
+    attempts = []
+    connect_timeouts = []
+    sockets = []
+    sent = []
+    delays = []
+
+    def connect(connection):
+        attempts.append(connection)
+        connect_timeouts.append(connection.timeout)
+        if len(attempts) < 3:
+            raise TimeoutError("_ssl.c:993: The handshake operation timed out")
+        connection.sock = _FakeHTTPSocket(sent, b'{"status":"Pending"}')
+        sockets.append(connection.sock)
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr(smoke.time, "sleep", delays.append)
+    config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=60)
+
+    order = smoke.create_swap_order(
+        config, "/api/swap/ckb-to-btc", {"btc_pay_req": "invoice"}, "0xabc"
+    )
+
+    assert order == {"status": "Pending"}
+    assert len(set(attempts)) == 3
+    assert delays == [1, 2]
+    assert connect_timeouts == [10, 10, 10]
+    assert sockets[0].timeout == 60
+    assert b"".join(sent).count(b"POST /api/swap/ckb-to-btc HTTP/") == 1
+
+
+def test_order_post_response_timeout_reconciles_by_hash_without_resending(monkeypatch):
+    attempts = []
+    sent = []
+
+    def connect(connection):
+        attempts.append(connection)
+        body = None if len(attempts) == 1 else b'{"payment_hash":"0xabc"}'
+        connection.sock = _FakeHTTPSocket(sent, body)
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
+
+    order = smoke.create_swap_order(
+        config, "/api/swap/ckb-to-btc", {"btc_pay_req": "invoice"}, "0xabc"
+    )
+
+    assert order == {"payment_hash": "0xabc"}
+    requests = b"".join(sent)
+    assert requests.count(b"POST /api/swap/ckb-to-btc HTTP/") == 1
+    assert requests.count(b"GET /api/order/0xabc HTTP/") == 1
+
+
+def test_api_stops_after_repeated_https_connection_timeouts(monkeypatch):
+    attempts = []
+
+    def connect(connection):
+        attempts.append(connection)
+        raise TimeoutError("The handshake operation timed out")
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr(smoke.time, "sleep", lambda _: None)
+    config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
+
+    with pytest.raises(AssertionError, match="handshake operation timed out"):
+        smoke.api_json(config, "POST", "/api/swap/ckb-to-btc", {})
+
+    assert len(attempts) == 3
 
 
 def test_flow2_reports_all_participant_states_and_remote_order_failure(monkeypatch):
@@ -162,7 +262,7 @@ def test_http400_upstream_fnn_liquidity_is_explicitly_attributed(monkeypatch, up
     source = urllib.error.HTTPError('https://swap.invalid/api/swap/btc-to-ckb', 400, 'error', {}, io.BytesIO(body))
     def fail(*_args, **_kwargs):
         raise source
-    monkeypatch.setattr(smoke.urllib.request, 'urlopen', fail)
+    monkeypatch.setattr(smoke.urllib.request.OpenerDirector, 'open', fail)
     config = SimpleNamespace(api_base_url='https://swap.invalid', command_timeout=1)
     with pytest.raises(AssertionError) as caught:
         smoke.api_json(config, 'POST', '/api/swap/btc-to-ckb', {'fiber_pay_req': 'invoice'})
