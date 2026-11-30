@@ -1,300 +1,88 @@
-name: cch daily smoke
-run-name: ${{ inputs.scheduled_date && format('CCH daily smoke · {0}', inputs.scheduled_date) || (github.event_name == 'schedule' && 'CCH daily smoke · GitHub fallback' || 'CCH daily smoke · manual') }}
+name: Node1 offline migration preview
 
 on:
-  schedule:
-    - cron: "17 2 * * *" # 10:17 Asia/Shanghai; fallback for the server timer
   workflow_dispatch:
-    # 参数速查（中文，含默认值/取值/坑）：docs/manual-trigger-parameters.md
-    # 每日任务自动发通知；普通手动运行由 send_discord_report 控制通知。
-    inputs:
-      scheduled_date:
-        description: "日期（手动测试请留空，不需要填写）：服务器定时任务会自动传入当天日期 YYYY-MM-DD，用于每日去重和发送日报。"
-        required: false
-        default: ""
-        type: string
-      send_discord_report:
-        description: "发送本次 Discord 测试通知：勾选＝发送；不勾选＝不发送。GitHub 始终保存完整报告，每日定时任务自动发送通知。"
-        required: false
-        default: false
-        type: boolean
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: cch-daily-smoke-test-new-02
   cancel-in-progress: false
 
 jobs:
-  daily-gate:
+  preview:
+    if: ${{ github.ref == 'refs/heads/codex/node1-v1-dry-run' && github.actor == 'sunchengzhu' }}
     runs-on: [self-hosted, test-new-02]
-    timeout-minutes: 2
-    outputs:
-      should_run: ${{ steps.claim.outputs.should_run }}
-      scheduled_date: ${{ steps.claim.outputs.scheduled_date }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Claim the daily execution
-        id: claim
-        env:
-          SCHEDULED_DATE: ${{ inputs.scheduled_date || '' }}
-        run: python3 scripts/claim_daily_smoke.py
-
-  cch-daily-smoke:
-    needs: daily-gate
-    if: ${{ needs.daily-gate.outputs.should_run == 'true' }}
-    runs-on: [self-hosted, test-new-02]
-    timeout-minutes: 30
-    outputs:
-      started_at: ${{ steps.report_start.outputs.started_at }}
-      duration_seconds: ${{ steps.report_metadata.outputs.duration_seconds }}
-      fnn_version: ${{ steps.verify_fnn.outputs.fnn_version }}
-      fnn_package: ${{ steps.verify_fnn.outputs.fnn_package }}
-      fnn_check: ${{ steps.verify_fnn.outputs.fnn_check }}
-      checkout_outcome: ${{ steps.checkout.outcome }}
-      python_outcome: ${{ steps.setup_python.outcome }}
-      dependencies_outcome: ${{ steps.install_dependencies.outcome }}
-      unit_outcome: ${{ steps.unit_tests.outcome }}
-      auth_outcome: ${{ steps.prepare_auth.outcome }}
-      fnn_outcome: ${{ steps.verify_fnn.outcome }}
-      liquidity_outcome: ${{ steps.lnd_liquidity.outcome }}
-      local_outcome: ${{ steps.local_cch.outcome }}
-      direct_outcome: ${{ steps.fiberswap_direct.outcome }}
-      relay_outcome: ${{ steps.fiberswap_relay.outcome }}
-      relay_failure_class: ${{ steps.fiberswap_relay.outputs.failure_class }}
-      direct_diagnostic: ${{ steps.fiberswap_direct.outputs.failure_diagnostic }}
-      relay_diagnostic: ${{ steps.fiberswap_relay.outputs.failure_diagnostic }}
-      cleanup_outcome: ${{ steps.cleanup_auth.outcome }}
-      local_report: ${{ steps.local_cch.outputs.report }}
-      direct_report: ${{ steps.fiberswap_direct.outputs.report }}
-      relay_report: ${{ steps.fiberswap_relay.outputs.report }}
-    env:
-      CCH_SMOKE_ENABLED: "1"
-      CCH_SMOKE_FNN_SOURCE: release
-      # Update these only after manually upgrading and validating both nodes.
-      CCH_SMOKE_FNN_EXPECTED_TAG: v0.10.1
-      CCH_SMOKE_FNN_EXPECTED_COMMIT: d9b6bbd
-      CCH_SMOKE_FNN_CLI: /home/ckb/fiber-test/testnet/node1/fnn-cli
-      CCH_SMOKE_F1_RPC: http://127.0.0.1:8227
-      CCH_SMOKE_F2_RPC: http://127.0.0.1:8229
-      CCH_SMOKE_LND_A_CONTAINER: lnd-a
-      CCH_SMOKE_LND_B_CONTAINER: lnd-b
-      CCH_SMOKE_LND_DIR: /data/.lnd
-      CCH_SMOKE_LND_NETWORK: testnet4
-      CCH_SMOKE_LND_MIN_SPENDABLE_SATS: "1000000"
-      CCH_SMOKE_LND_TOPUP_SATS: "3000000"
-      CCH_FIBER_SWAP_SMOKE_ENABLED: "1"
-      CCH_FIBER_SWAP_FNN_CLI: /home/ckb/fiber-test/testnet/node1/fnn-cli
-      CCH_FIBER_SWAP_F2_RPC: http://127.0.0.1:8229
-      CCH_FIBER_SWAP_AMOUNT_SATS: "100"
-      CCH_FIBER_SWAP_MAX_CCH_FEE_SATS: "100"
-      CCH_FIBER_SWAP_MAX_FIBER_FEE: "100"
-      CCH_FIBER_SWAP_LND_FEE_LIMIT_SATS: "10"
-      CCH_FIBER_SWAP_PAYMENT_TIMEOUT: "120"
-      CCH_FIBER_SWAP_API_BASE_URL: https://fiber-swap-api.retric.uk
-      CCH_FIBER_SWAP_LND_D_CONTAINER: lnd-d
-      CCH_FIBER_SWAP_LND_DIR: /data/.lnd
-      CCH_FIBER_SWAP_LND_NETWORK: testnet
-      CCH_FIBER_SWAP_LND_D_PUBKEY: 027431fbdbbc67df1ed0cf30568fe8ab04ef2fbff296ebcc0c826dc01e923799f5
-      CCH_FIBER_SWAP_LND_REMOTE_PUBKEY: 03c7796e27b079b25ea5c9f02dbb289ab1720248ecdd25dceed7cd489f2fe6290d
-      CCH_FIBER_SWAP_LND_CHANNEL_POINT: 70fdfd0dd7960b1b7ca1f562ae031b3a37925fa957eb97c97536f82ed5f37c35:1
-      CCH_FIBER_SWAP_BOTTLE_PUBKEY: 02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71
-      CCH_FIBER_SWAP_FIBER_CHANNEL_ID: "0x27415e31cc73df8d60bfe6dcc39327e09e55dd21e7ca2c6422f4b592612582c4"
-
-      CCH_FIBER_SWAP_RELAY_LND_CONTAINER: lnd-c
-      CCH_FIBER_SWAP_RELAY_NODE_PUBKEY: 03676dd479c6c5422bdcec4691f42f1a6c6b386519b431542e03f31e773d570a41
-      CCH_FIBER_SWAP_RELAY_CHANNEL_POINT: 0cedcc728ba1a51582c6650fc14f1a862912ee4ea400a94049c83326b7e5408e:1
-      # Second hop: Rainbow Dash ↔ FiberSwap. The first hop's SCID is read
-      # separately from lnd-c's channel selected by channel point.
-      CCH_FIBER_SWAP_RELAY_TO_FIBER_SWAP_SCID: "5637388530143199233"
-      CCH_FIBER_SWAP_RELAY_LND_FEE_LIMIT_SATS: "80"
-
-    steps:
-      - name: Start report timer
-        id: report_start
-        run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
-
-      - id: checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        id: setup_python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        id: install_dependencies
-        run: python -m pip install --disable-pip-version-check -r requirements.txt
-
-      - name: Run unit tests
-        id: unit_tests
+      - name: Stop node1 and inspect the four V1 records
+        shell: bash
         run: |
-          python -m pytest -q \
-            --ignore=tests/test_cch_daily_smoke.py \
-            --ignore=tests/test_fiber_swap_daily_smoke.py \
-            --ignore=tests/test_fiber_swap_relay_daily_smoke.py
-
-      - name: Prepare FNN auth file
-        id: prepare_auth
-        env:
-          FNN_AUTH_TOKEN: ${{ secrets.CCH_SMOKE_FNN_AUTH_TOKEN }}
-        run: |
-          FNN_AUTH_TOKEN_VALUE="${FNN_AUTH_TOKEN:-}"
-          unset FNN_AUTH_TOKEN
-          if [ -z "$FNN_AUTH_TOKEN_VALUE" ]; then
-            echo "::error::Missing repository secret CCH_SMOKE_FNN_AUTH_TOKEN."
+          set -Eeuo pipefail
+          [[ "$(hostname -s)" == test-new-02 && "$(id -un)" == ckb ]]
+          node=/home/ckb/fiber-test/testnet/node1
+          service=fiber-testnet1.service
+          [[ -x "$node/fnn" && -d "$node/fiber/store" && -r "$node/logs/node.log" ]]
+          version=$("$node/fnn" --version)
+          [[ "$version" == 'fnn Fiber v0.11.0-rc1 (54669b4 '* ]]
+          work=$(mktemp -d)
+          trap 'rm -f -- "$work/cert.pem" "$work/output.txt" "$work/check.der" "$work/output.der"; rmdir -- "$work"' EXIT
+          cat >"$work/cert.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEGTCCAoGgAwIBAgIUFAFVvayuI28eVyA91vIC3Xx2O8swDQYJKoZIhvcNAQEL
+          BQAwHDEaMBgGA1UEAwwRY2NoLW5vZGUxLXByZXZpZXcwHhcNMjYxMTMwMTIwNzUy
+          WhcNMjYxMjAyMTIwNzUyWjAcMRowGAYDVQQDDBFjY2gtbm9kZTEtcHJldmlldzCC
+          AaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBALjUuxxXKsOECXuwgm+EFLYD
+          xz6Rqzzm0yMspREZhOhEoKHqA9PbDhnwdeT3BXAUBat8yU37HpLRe8k8A3EVQ/QC
+          JBT1D0fvGEXvOd/ImUrVY1UZeQKonZUy93OXBbq4dMjwk4ozpJ5kHNJH8OxV0Uvj
+          D2D37V4Qm+Gno5/EjiX4C9QnoZs5qei/pOjPzgkRZMhuNnNjD1sdHlKv/Il2CSnK
+          h0bZp/S56syZIwhQRrL862wpjmYGCUQqPZ4+yhNMAMEO9p6vpRCrSrM27vKbYShr
+          OHz54dygaNhN4s9oilPnJD2Zqi9ycEFcJPZ01Av9jM19bx6maI6IIeJKESAMgPRb
+          TB1nP0zr9+RNWPwMnZRVxpxfmG+crAyCe6BXHnJOHu2JLdCQDkuWxkKKRHr62Da0
+          gCnnhaDfs0BjeXh4kvgSh2x6p3SeNZrhXe7d1/jW1nqaIBU5hE7voSRmRea4XSm7
+          25QH10BLEZ8Q5UmCn7dDDhgPz78ws10ammQEFHdXBQIDAQABo1MwUTAdBgNVHQ4E
+          FgQU868X/sOLHtSYA4ONas87H6ZbMoYwHwYDVR0jBBgwFoAU868X/sOLHtSYA4ON
+          as87H6ZbMoYwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAeHV+
+          0a2AAEY2isVULobKnsVWvzcvnd78exsBNRZqwHMQK+QHPXokSJ06gwSa55bkhWFt
+          MjvngHEiGn2Jg8hk2KOXjIpozhd2Sj8F41M75u9fwewqM4CFfH6rMAtWDvYmz/dJ
+          x6558LEzM39R0Og9FXRgQGY9Uw+feA9pp+ryQJc955Jxn36h+PWbdXPj+4d+QnmM
+          FUMJd/w8ZZhJOz4HnE44m/b00vJzd7Zr50Q2OIyya8u3geH7mrm9VkZTvGlrXKH4
+          8+VOixMOM9AEHSaPopJzzJcpH6eDaw7/xaTvoB6GvP9JassQk4+8vCqCGftXpRaf
+          gQpSA+IyrDEE6qoSiKT0ugagxjrHyyKTMBTgBwxK+Mi8jGo13SiHVJVN42zWeGZu
+          ytS2It6/ko+1zEBYfgGlsQClySkfMBXB/7pQb+jHp+0QWcKo3zMGuCENonTDA4ks
+          0ZDAmCB35RdR4o7ZXoWsEvxPsYy1eKAkk37JSAseWFrU49uNp2X9iwdqhsH7
+          -----END CERTIFICATE-----
+          CERT
+          openssl cms -encrypt -binary -aes256 -outform DER "$work/cert.pem" </dev/null >"$work/check.der"
+          watchtower_ids=$(
+            grep -m 1 -B 40 -F '2026-11-30T11:33:24.401115Z' "$node/logs/node.log" |
+              sed -nE 's/^Hash256\((0x[0-9a-f]{64})\): Local V1 watchtower entry has no safely closed matching local channel and funding keys;.*/\1/p' |
+              LC_ALL=C sort -u
+          )
+          digest=$(printf '%s\n' "$watchtower_ids" | sha256sum | cut -d ' ' -f 1)
+          if [[ "$digest" != '8be599541c17cc32f049a8b4de330832a065517fe8b90ebdeb1c162eb949bd85' ]]; then
+            echo 'The log did not yield the four expected channel IDs.' >&2
             exit 1
           fi
-
-          FNN_AUTH_FILE="$(mktemp "${RUNNER_TEMP}/cch-fnn-auth.XXXXXX")"
-          cleanup_failed_prepare() {
-            rm -f -- "$FNN_AUTH_FILE"
-          }
-          trap cleanup_failed_prepare EXIT
-          trap 'exit 129' HUP
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-
-          chmod 600 "$FNN_AUTH_FILE"
-          printf '%s' "$FNN_AUTH_TOKEN_VALUE" > "$FNN_AUTH_FILE"
-          unset FNN_AUTH_TOKEN_VALUE
-          {
-            printf 'CCH_SMOKE_FNN_AUTH_TOKEN_FILE=%s\n' "$FNN_AUTH_FILE"
-            printf 'CCH_FIBER_SWAP_FNN_AUTH_TOKEN_FILE=%s\n' "$FNN_AUTH_FILE"
-            printf 'CCH_FNN_AUTH_TEMP_FILE=%s\n' "$FNN_AUTH_FILE"
-          } >> "$GITHUB_ENV"
-          trap - EXIT HUP INT TERM
-
-      - name: Verify installed Fiber nodes
-        id: verify_fnn
-        run: scripts/verify_fnn.sh
-
-      - name: Ensure LND outbound liquidity
-        id: lnd_liquidity
-        run: python scripts/ensure_lnd_liquidity.py
-
-      - name: Prepare relay peer connectivity
-        id: relay_connectivity
-        continue-on-error: true
-        run: python scripts/prepare_relay_connectivity.py
-
-      - name: Run local CCH smoke
-        id: local_cch
-        continue-on-error: true
-        run: |
-          python -m pytest -q -s --no-header \
-            tests/test_cch_daily_smoke.py::test_cch_daily_smoke_bidirectional
-
-      - name: Run FiberSwap CCH smoke (direct Lightning channel)
-        id: fiberswap_direct
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          python -m pytest -q -s --no-header \
-            tests/test_fiber_swap_daily_smoke.py::test_fiber_swap_bidirectional
-
-      - name: Run FiberSwap CCH smoke (via relay LND)
-        id: fiberswap_relay
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          CCH_FIBER_SWAP_RELAY_SMOKE_ENABLED: "1"
-          CCH_FIBER_SWAP_RELAY_RECOVERY_PREPARED: "1"
-        run: |
-          python -m pytest -q -s --no-header \
-            tests/test_fiber_swap_relay_daily_smoke.py::test_fiber_swap_via_relay_lnd_bidirectional
-
-      - name: Remove FNN auth file
-        id: cleanup_auth
-        if: ${{ always() }}
-        run: |
-          if [ -n "${CCH_FNN_AUTH_TEMP_FILE:-}" ]; then
-            rm -f -- "$CCH_FNN_AUTH_TEMP_FILE"
-          fi
-
-      - name: Finalize report metadata
-        id: report_metadata
-        if: ${{ always() }}
-        env:
-          STARTED_AT: ${{ steps.report_start.outputs.started_at }}
-        run: |
-          if [[ "$STARTED_AT" =~ ^[0-9]+$ ]]; then
-            echo "duration_seconds=$(( $(date +%s) - STARTED_AT ))" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Evaluate smoke outcomes
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
-        env:
-          LOCAL_OUTCOME: ${{ steps.local_cch.outcome }}
-          DIRECT_OUTCOME: ${{ steps.fiberswap_direct.outcome }}
-          RELAY_OUTCOME: ${{ steps.fiberswap_relay.outcome }}
-        run: |
-          echo "Smoke outcomes: local=$LOCAL_OUTCOME, direct=$DIRECT_OUTCOME, relay=$RELAY_OUTCOME"
-          if [[ "$LOCAL_OUTCOME" != "success" || "$DIRECT_OUTCOME" != "success" || "$RELAY_OUTCOME" != "success" ]]; then
-            echo "::error::At least one smoke scenario failed or did not run."
-            exit 1
-          fi
-
-  report:
-    name: Daily smoke report
-    runs-on: ubuntu-22.04
-    needs: [daily-gate, cch-daily-smoke]
-    if: ${{ always() && (needs.daily-gate.outputs.should_run == 'true' || needs.daily-gate.result == 'failure') }}
-
-    env:
-      CCH_REPORT_JOB_RESULT: ${{ needs.daily-gate.result == 'failure' && 'failure' || needs.cch-daily-smoke.result }}
-      CCH_REPORT_SMOKE_JOB_RESULT: ${{ needs.cch-daily-smoke.result }}
-      CCH_REPORT_GATE_OUTCOME: ${{ needs.daily-gate.result }}
-      CCH_REPORT_SCHEDULED_DATE: ${{ needs.daily-gate.outputs.scheduled_date }}
-      CCH_REPORT_STARTED_AT: ${{ needs.cch-daily-smoke.outputs.started_at }}
-      CCH_REPORT_TRIGGER: ${{ github.event_name }}
-      CCH_REPORT_BRANCH: ${{ github.ref_name }}
-      CCH_REPORT_FIBER_SOURCE: release
-      CCH_REPORT_FNN_VERSION: ${{ needs.cch-daily-smoke.outputs.fnn_version }}
-      CCH_REPORT_FNN_PACKAGE: ${{ needs.cch-daily-smoke.outputs.fnn_package }}
-      CCH_REPORT_FNN_CHECK: ${{ needs.cch-daily-smoke.outputs.fnn_check }}
-      CCH_REPORT_TOTAL_SECONDS: ${{ needs.cch-daily-smoke.outputs.duration_seconds }}
-      CCH_REPORT_CHECKOUT_OUTCOME: ${{ needs.cch-daily-smoke.outputs.checkout_outcome }}
-      CCH_REPORT_PYTHON_OUTCOME: ${{ needs.cch-daily-smoke.outputs.python_outcome }}
-      CCH_REPORT_DEPENDENCIES_OUTCOME: ${{ needs.cch-daily-smoke.outputs.dependencies_outcome }}
-      CCH_REPORT_UNIT_OUTCOME: ${{ needs.cch-daily-smoke.outputs.unit_outcome }}
-      CCH_REPORT_AUTH_OUTCOME: ${{ needs.cch-daily-smoke.outputs.auth_outcome }}
-      CCH_REPORT_FNN_OUTCOME: ${{ needs.cch-daily-smoke.outputs.fnn_outcome }}
-      CCH_REPORT_LIQUIDITY_OUTCOME: ${{ needs.cch-daily-smoke.outputs.liquidity_outcome }}
-      CCH_REPORT_LOCAL_OUTCOME: ${{ needs.cch-daily-smoke.outputs.local_outcome }}
-      CCH_REPORT_DIRECT_OUTCOME: ${{ needs.cch-daily-smoke.outputs.direct_outcome }}
-      CCH_REPORT_RELAY_OUTCOME: ${{ needs.cch-daily-smoke.outputs.relay_outcome }}
-      CCH_REPORT_FAILURE_CLASS: ${{ needs.cch-daily-smoke.outputs.relay_failure_class }}
-      CCH_REPORT_DIRECT_DIAGNOSTIC: ${{ needs.cch-daily-smoke.outputs.direct_diagnostic }}
-      CCH_REPORT_RELAY_DIAGNOSTIC: ${{ needs.cch-daily-smoke.outputs.relay_diagnostic }}
-      CCH_REPORT_CLEANUP_OUTCOME: ${{ needs.cch-daily-smoke.outputs.cleanup_outcome }}
-      CCH_REPORT_LOCAL_JSON: ${{ needs.cch-daily-smoke.outputs.local_report }}
-      CCH_REPORT_DIRECT_JSON: ${{ needs.cch-daily-smoke.outputs.direct_report }}
-      CCH_REPORT_RELAY_JSON: ${{ needs.cch-daily-smoke.outputs.relay_report }}
-      CCH_REPORT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      CCH_REPORT_RUN_NUMBER: ${{ github.run_number }}
-      CCH_REPORT_RUN_ATTEMPT: ${{ github.run_attempt }}
-      CCH_REPORT_SHA: ${{ github.sha }}
-
-    steps:
-      - uses: actions/checkout@v7
-        continue-on-error: true
-
-      - name: Read latest stable Fiber release for the report
-        if: ${{ always() }}
-        run: python3 scripts/send_daily_smoke_report.py --check-latest-release
-
-      - name: Write detailed CI report
-        if: ${{ always() }}
-        run: python3 scripts/send_daily_smoke_report.py --summary-only
-
-      - name: Send compact Discord report
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.scheduled_date != '' || inputs.send_discord_report) }}
-        continue-on-error: true
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python3 scripts/send_daily_smoke_report.py
+          sudo -n systemctl stop "$service"
+          [[ "$(systemctl show "$service" -p ActiveState --value)" == inactive ]]
+          [[ "$(systemctl show "$service" -p MainPID --value)" == 0 ]]
+          echo 'node1 stopped; starting four dry runs.'
+          count=0
+          while IFS= read -r channel_id; do
+            rc=0
+            {
+              printf '\n=== %s ===\n' "$channel_id"
+              timeout --signal=TERM 120 "$node/fnn" drop-v1-channel \
+                --store-path "$node/fiber/store" --channel-id "$channel_id" --dry-run || rc=$?
+              printf 'dry_run_exit=%s\n' "$rc"
+            } >>"$work/output.txt" 2>&1
+            count=$((count + 1))
+            printf 'Preview %s finished with status %s.\n' "$count" "$rc"
+          done <<<"$watchtower_ids"
+          openssl cms -encrypt -binary -aes256 -outform DER \
+            -in "$work/output.txt" -out "$work/output.der" "$work/cert.pem"
+          printf 'ENCRYPTED_PREVIEW_V1='
+          base64 -w 0 "$work/output.der"
+          printf '\n'
+          systemctl show "$service" -p ActiveState -p MainPID
