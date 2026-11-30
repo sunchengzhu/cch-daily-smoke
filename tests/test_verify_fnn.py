@@ -27,12 +27,15 @@ def fake_node(path: Path, version: str) -> None:
     binary.chmod(0o755)
 
 
-def run_verify(tmp_path: Path, node2_version: str, *, node1_version=None, cli_version="fnn-cli 0.10.0-rc3") -> subprocess.CompletedProcess[str]:
+def run_verify(
+    tmp_path: Path, node2_version: str, *, node1_version=None,
+    cli_version="fnn-cli 0.10.0-rc3", cli_path=None,
+) -> subprocess.CompletedProcess[str]:
     node1, node2 = tmp_path / "node1", tmp_path / "node2"
     expected = "fnn Fiber v0.10.0-rc3 (7c8b0e2 2026-11-12)"
     fake_node(node1, node1_version or expected)
     fake_node(node2, node2_version)
-    cli = node1 / "fnn-cli"
+    cli = cli_path if cli_path is not None else node1 / "fnn-cli"
     cli.write_text(
         "#!/bin/sh\n"
         f"if [ \"$1\" = --version ]; then echo '{cli_version}'; else "
@@ -49,6 +52,7 @@ def run_verify(tmp_path: Path, node2_version: str, *, node1_version=None, cli_ve
         "CCH_SMOKE_FNN_EXPECTED_COMMIT": "7c8b0e2",
         "CCH_SMOKE_NODE1_DIR": str(node1),
         "CCH_SMOKE_NODE2_DIR": str(node2),
+        "CCH_SMOKE_FNN_CLI": str(cli_path) if cli_path is not None else "",
         "CCH_SMOKE_FNN_AUTH_TOKEN_FILE": str(token),
         "GITHUB_OUTPUT": str(output),
     }
@@ -62,7 +66,14 @@ def test_matching_nodes_pass_and_report_installed_version(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "Both installed Fiber nodes match" in result.stdout
-    assert "fnn_package=installed release v0.10.0-rc3" in (tmp_path / "output").read_text()
+    assert "fnn_package=installed Fiber build v0.10.0-rc3 (7c8b0e2)" in (tmp_path / "output").read_text()
+
+
+def test_verification_uses_the_cli_configured_for_smoke(tmp_path):
+    version = "fnn Fiber v0.10.0-rc3 (7c8b0e2 2026-11-12)"
+    result = run_verify(tmp_path, version, cli_path=tmp_path / "smoke-fnn-cli")
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_mismatched_node_fails_without_replacing_it(tmp_path):
@@ -92,7 +103,7 @@ def test_first_node_mismatch_still_reports_both_nodes_and_cli(tmp_path):
     assert check["cli_version"] == "fnn-cli 0.9.1"
     assert len(check["problems"]) == 3
     assert "test-token" not in (result.stdout + result.stderr + outputs["fnn_check"])
-    assert "installed release" not in outputs["fnn_package"]
+    assert "installed Fiber build" not in outputs["fnn_package"]
 
 
 def test_manual_release_upgrade_requires_explicit_tag(tmp_path):

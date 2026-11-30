@@ -7,6 +7,7 @@ EXPECTED_TAG="${CCH_SMOKE_FNN_EXPECTED_TAG:?set the tested FNN release tag}"
 EXPECTED_COMMIT="${CCH_SMOKE_FNN_EXPECTED_COMMIT:?set the tested FNN commit}"
 NODE1_DIR="${CCH_SMOKE_NODE1_DIR:-/home/ckb/fiber-test/testnet/node1}"
 NODE2_DIR="${CCH_SMOKE_NODE2_DIR:-/home/ckb/fiber-test/testnet/node2}"
+FNN_CLI="${CCH_SMOKE_FNN_CLI:-$NODE1_DIR/fnn-cli}"
 F1_RPC="${CCH_SMOKE_F1_RPC:-http://127.0.0.1:8227}"
 F2_RPC="${CCH_SMOKE_F2_RPC:-http://127.0.0.1:8229}"
 AUTH_TOKEN_FILE="${CCH_SMOKE_FNN_AUTH_TOKEN_FILE:?set the FNN auth token file}"
@@ -38,7 +39,7 @@ emit_verification() {
       nodes:$nodes,cli_version:$cli_version,running:$running,problems:$problems}')"
   write_output fnn_check "$diagnostic"
   if [[ "$VERIFY_STATUS" == verified ]]; then
-    write_output fnn_package "installed release $EXPECTED_TAG"
+    write_output fnn_package "installed Fiber build $EXPECTED_TAG ($EXPECTED_COMMIT)"
   else
     write_output fnn_package "manual installation; verification $VERIFY_STATUS"
   fi
@@ -64,7 +65,6 @@ for node in node1 node2; do
   printf '%s: %s\n' "$node" "$version"
 done
 
-FNN_CLI="$NODE1_DIR/fnn-cli"
 if [[ -x "$FNN_CLI" ]] && CLI_VERSION="$("$FNN_CLI" --version | head -n 1)"; then
   if [[ "$CLI_VERSION" != "fnn-cli ${EXPECTED_TAG#v}" ]]; then
     record_problem CLI version-mismatch "fnn-cli ${EXPECTED_TAG#v}" "$CLI_VERSION"
