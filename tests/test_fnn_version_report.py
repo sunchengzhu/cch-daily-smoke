@@ -92,12 +92,16 @@ def test_matching_release_is_shown_once_without_node_inventory():
 
 
 @pytest.mark.parametrize(
-    ("status", "expected_commit", "show_pr"),
-    [("verified", "54669b4", True), ("verified", "abcdef0", False),
-     ("version-mismatch", "54669b4", False)],
+    ("status", "expected_commit", "show_pr", "suffix"),
+    [
+        ("verified", "54669b4", True, ""),
+        ("verified", "abcdef0", False, " · PR source needs review"),
+        ("version-mismatch", "54669b4", False, ""),
+    ],
 )
-def test_pr_build_provenance_requires_the_verified_commit(status, expected_commit, show_pr):
-    version = "fnn Fiber v0.11.0-rc1 (54669b4 2026-11-30)"
+def test_pr_build_provenance_requires_the_verified_commit(status, expected_commit, show_pr, suffix):
+    actual_commit = expected_commit if status == "verified" else "abcdef0"
+    version = f"fnn Fiber v0.11.0-rc1 ({actual_commit} 2026-11-30)"
     env = complete_env()
     env.update({
         "CCH_REPORT_FIBER_SOURCE": "pr",
@@ -110,7 +114,7 @@ def test_pr_build_provenance_requires_the_verified_commit(status, expected_commi
     summary = github_summary(env)
     compact = "`v0.11.0-rc1 (54669b4)` · [PR #1812](https://github.com/nervosnetwork/fiber/pull/1812)"
 
-    expected = compact if show_pr else f"`{version}`"
+    expected = compact if show_pr else f"`{version}`{suffix}"
     assert f"Fiber {expected}" in overview.splitlines()
     assert f"| Fiber | {expected} |" in summary.splitlines()
 

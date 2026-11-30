@@ -266,16 +266,18 @@ def _fiber_version_summary(report: Mapping[str, Any]) -> str:
     version_text = f"`{_truncate(_md(version), 100)}`"
     if source == "pr":
         check = report.get("fnn_check", {})
+        if check.get("status") != "verified":
+            return version_text
         number = report.get("fiber_pr_number", "")
         commit = report.get("fiber_pr_commit")
         if (
             tag
-            and check.get("status") == "verified"
-            and commit and commit == check.get("expected_commit")
+            and commit
+            and commit == check.get("expected_commit")
             and re.fullmatch(r"[1-9][0-9]*", number)
         ):
             return f"`v{tag[1]} ({commit[:7]})` · [PR #{number}]({FIBER_PULL_BASE}{number})"
-        return version_text
+        return f"{version_text} · PR source needs review"
 
     if not tag or source != "release":
         return f"{version_text} · {_truncate(_md(source), 80)}"
