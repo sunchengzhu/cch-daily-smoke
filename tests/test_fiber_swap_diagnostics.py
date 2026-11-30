@@ -79,14 +79,29 @@ class _FakeHTTPSocket:
     def makefile(self, *_args):
         if self.response is None:
             return _TimedOutResponse()
-        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(self.response)}\r\n\r\n"
-        return io.BytesIO(header.encode() + self.response)
+        return io.BytesIO(self.response)
 
     def close(self):
         pass
 
 
-def test_order_post_retries_tls_handshake_timeouts(monkeypatch):
+def _http_response(body, *, status="200 OK", content_length=None):
+    length = len(body) if content_length is None else content_length
+    return f"HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n".encode() + body
+
+
+def _stub_https_responses(monkeypatch, sent, *responses):
+    responses = iter(responses)
+
+    def connect(connection):
+        connection.sock = _FakeHTTPSocket(sent, next(responses))
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    return SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
+
+
+def test_order_post_retries_tls_handshake_timeouts(monkeypatch, capsys):
     attempts = []
     connect_timeouts = []
     sockets = []
@@ -98,7 +113,7 @@ def test_order_post_retries_tls_handshake_timeouts(monkeypatch):
         connect_timeouts.append(connection.timeout)
         if len(attempts) < 3:
             raise TimeoutError("_ssl.c:993: The handshake operation timed out")
-        connection.sock = _FakeHTTPSocket(sent, b'{"status":"Pending"}')
+        connection.sock = _FakeHTTPSocket(sent, _http_response(b'{"status":"Pending"}'))
         sockets.append(connection.sock)
 
     monkeypatch.setenv("no_proxy", "*")
@@ -116,20 +131,29 @@ def test_order_post_retries_tls_handshake_timeouts(monkeypatch):
     assert connect_timeouts == [10, 10, 10]
     assert sockets[0].timeout == 60
     assert b"".join(sent).count(b"POST /api/swap/ckb-to-btc HTTP/") == 1
+    log = capsys.readouterr().out
+    assert "attempt 1/3" in log
+    assert "attempt 2/3" in log
 
 
-def test_order_post_response_timeout_reconciles_by_hash_without_resending(monkeypatch):
-    attempts = []
+@pytest.mark.parametrize(
+    "post_response",
+    [
+        pytest.param(None, id="response-timeout"),
+        pytest.param(b"", id="remote-disconnect"),
+        pytest.param(_http_response(b"{", content_length=20), id="truncated-body"),
+        pytest.param(
+            _http_response(b'{"error":"upstream"}', status="500 Internal Server Error"),
+            id="server-error",
+        ),
+        pytest.param(_http_response(b"not-json"), id="malformed-success-body"),
+    ],
+)
+def test_order_post_ambiguous_response_reconciles_without_resending(monkeypatch, post_response):
     sent = []
-
-    def connect(connection):
-        attempts.append(connection)
-        body = None if len(attempts) == 1 else b'{"payment_hash":"0xabc"}'
-        connection.sock = _FakeHTTPSocket(sent, body)
-
-    monkeypatch.setenv("no_proxy", "*")
-    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
-    config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
+    config = _stub_https_responses(
+        monkeypatch, sent, post_response, _http_response(b'{"payment_hash":"0xabc"}')
+    )
 
     order = smoke.create_swap_order(
         config, "/api/swap/ckb-to-btc", {"btc_pay_req": "invoice"}, "0xabc"
@@ -141,11 +165,29 @@ def test_order_post_response_timeout_reconciles_by_hash_without_resending(monkey
     assert requests.count(b"GET /api/order/0xabc HTTP/") == 1
 
 
-def test_api_stops_after_repeated_https_connection_timeouts(monkeypatch):
+def test_order_post_rejected_by_http400_does_not_look_up_order(monkeypatch):
+    sent = []
+    config = _stub_https_responses(
+        monkeypatch,
+        sent,
+        _http_response(b'{"error":"invalid invoice"}', status="400 Bad Request"),
+    )
+
+    with pytest.raises(AssertionError, match="HTTP 400"):
+        smoke.create_swap_order(config, "/api/swap/ckb-to-btc", {}, "0xabc")
+
+    requests = b"".join(sent)
+    assert requests.count(b"POST /api/swap/ckb-to-btc HTTP/") == 1
+    assert b"GET /api/order/" not in requests
+
+
+def test_order_post_stops_after_three_pre_send_timeouts_without_order_lookup(monkeypatch):
     attempts = []
+    sent = []
 
     def connect(connection):
         attempts.append(connection)
+        connection.sock = _FakeHTTPSocket(sent)
         raise TimeoutError("The handshake operation timed out")
 
     monkeypatch.setenv("no_proxy", "*")
@@ -154,9 +196,41 @@ def test_api_stops_after_repeated_https_connection_timeouts(monkeypatch):
     config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
 
     with pytest.raises(AssertionError, match="handshake operation timed out"):
-        smoke.api_json(config, "POST", "/api/swap/ckb-to-btc", {})
+        smoke.create_swap_order(config, "/api/swap/ckb-to-btc", {}, "0xabc")
 
     assert len(attempts) == 3
+    assert sent == []
+
+
+def test_order_post_redirect_followup_timeout_still_looks_up_order(monkeypatch):
+    sent = []
+    attempts = []
+
+    def connect(connection):
+        attempts.append(connection)
+        if len(attempts) == 1:
+            response = (
+                b"HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\n\r\n"
+            )
+        elif len(attempts) <= 4:
+            raise TimeoutError("The handshake operation timed out")
+        else:
+            response = _http_response(b'{"payment_hash":"0xabc"}')
+        connection.sock = _FakeHTTPSocket(sent, response)
+
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    monkeypatch.setattr(smoke.time, "sleep", lambda _: None)
+    config = SimpleNamespace(api_base_url="https://swap.invalid", command_timeout=1)
+
+    order = smoke.create_swap_order(config, "/api/swap/ckb-to-btc", {}, "0xabc")
+
+    assert order == {"payment_hash": "0xabc"}
+    assert len(attempts) == 5
+    requests = b"".join(sent)
+    assert requests.count(b"POST /api/swap/ckb-to-btc HTTP/") == 1
+    assert requests.count(b"GET /api/order/0xabc HTTP/") == 1
+    assert b"GET /receipt" not in requests
 
 
 def test_flow2_reports_all_participant_states_and_remote_order_failure(monkeypatch):

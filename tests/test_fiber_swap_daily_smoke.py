@@ -226,8 +226,20 @@ def fiber_swap_lncli_raw(config: FiberSwapSmokeConfig, args: list[str], timeout=
         )
 
 
-class _FiberSwapConnectTimeout(TimeoutError):
-    """Timeout before sending the HTTPS request to FiberSwap."""
+class FiberSwapRequestError(AssertionError):
+    """An API request failed, with or without a known server-side outcome."""
+
+    def __init__(self, message: str, *, outcome_unknown: bool):
+        super().__init__(message)
+        self.outcome_unknown = outcome_unknown
+
+
+class _FiberSwapConnectError(OSError):
+    """The HTTPS connection failed before this request was sent."""
+
+    def __init__(self, cause: Exception):
+        super().__init__(str(cause))
+        self.timed_out = isinstance(cause, TimeoutError)
 
 
 class _FiberSwapHTTPSConnection(http.client.HTTPSConnection):
@@ -236,34 +248,41 @@ class _FiberSwapHTTPSConnection(http.client.HTTPSConnection):
         try:
             self.timeout = min(response_timeout, 10)
             super().connect()
-        except TimeoutError as exc:
-            raise _FiberSwapConnectTimeout(str(exc)) from exc
+            self.sock.settimeout(response_timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            raise _FiberSwapConnectError(exc) from exc
         finally:
             self.timeout = response_timeout
-        self.sock.settimeout(response_timeout)
 
 
 class _FiberSwapHTTPSHandler(urllib.request.HTTPSHandler):
+    last_request: urllib.request.Request | None = None
+
     def do_open(self, _http_class, request, **connection_options):
+        # A redirect can open a new connection after the original POST was sent.
+        self.last_request = request
         # Retry only errors from connect(), which includes the TLS handshake.
         # urllib closes the failed socket and creates a new connection here.
-        for delay in (1, 2):
+        delays = (1, 2, None)
+        for attempt, delay in enumerate(delays, start=1):
             try:
                 return super().do_open(
                     _FiberSwapHTTPSConnection, request, **connection_options
                 )
             except urllib.error.URLError as exc:
-                if not isinstance(exc.reason, _FiberSwapConnectTimeout):
+                reason = exc.reason
+                if (
+                    delay is None
+                    or not isinstance(reason, _FiberSwapConnectError)
+                    or not reason.timed_out
+                ):
                     raise
                 print(
-                    "FiberSwap HTTPS connection timed out before sending the request; "
+                    f"FiberSwap HTTPS connect attempt {attempt}/{len(delays)} timed out; "
                     f"retrying in {delay}s",
                     flush=True,
                 )
                 time.sleep(delay)
-        return super().do_open(
-            _FiberSwapHTTPSConnection, request, **connection_options
-        )
 
 
 @failure_phase("fiberswap-api")
@@ -287,35 +306,58 @@ def api_json(
         headers=headers,
         method=method,
     )
+    handler = _FiberSwapHTTPSHandler()
+    opener = urllib.request.build_opener(handler)
     try:
-        opener = urllib.request.build_opener(_FiberSwapHTTPSHandler())
         with opener.open(
             request, timeout=config.command_timeout
         ) as response:
-            body = response.read().decode("utf-8")
+            body = response.read()
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        error = AssertionError(
-            f"FiberSwap API {method} {path} returned HTTP {exc.code}: {body}"
+        # A clear rejection of the original request needs no lookup. A proxy
+        # or server failure can leave an order behind even after returning 5xx.
+        rejected = (
+            exc.code in {400, 401, 403, 404, 405, 415, 422}
+            and handler.last_request is request
+            and exc.geturl() == request.full_url
         )
         try:
-            error.smoke_api_response = json.loads(body)
+            message = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as read_error:
+            message = f"could not read the error response: {read_error}"
+        error = FiberSwapRequestError(
+            f"FiberSwap API {method} {path} returned HTTP {exc.code}: {message}",
+            outcome_unknown=not rejected,
+        )
+        try:
+            error.smoke_api_response = json.loads(message)
         except ValueError:
             pass
         raise error from exc
     except urllib.error.URLError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} failed: {exc.reason}"
+        not_sent = (
+            isinstance(exc.reason, _FiberSwapConnectError)
+            and handler.last_request is request
+        )
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} failed: {exc.reason}",
+            outcome_unknown=not not_sent,
         ) from exc
     except TimeoutError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} timed out"
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} timed out", outcome_unknown=True
+        ) from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} failed: {exc}", outcome_unknown=True
         ) from exc
     try:
-        return json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise AssertionError(
-            f"FiberSwap API {method} {path} returned invalid JSON: {body}"
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        invalid_body = body.decode("utf-8", errors="replace")
+        raise FiberSwapRequestError(
+            f"FiberSwap API {method} {path} returned invalid JSON: {invalid_body}",
+            outcome_unknown=True,
         ) from exc
 
 
@@ -329,10 +371,12 @@ def create_swap_order(
 
     try:
         return api_json(config, "POST", path, payload)
-    except AssertionError as post_error:
+    except FiberSwapRequestError as post_error:
+        if not post_error.outcome_unknown:
+            raise
         try:
             order = api_json(config, "GET", f"/api/order/{payment_hash}")
-        except AssertionError:
+        except FiberSwapRequestError:
             raise post_error
         print(
             "FiberSwap order POST response was ambiguous; recovered the "
