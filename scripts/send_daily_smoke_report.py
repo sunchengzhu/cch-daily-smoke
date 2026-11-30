@@ -28,6 +28,7 @@ EMBED_TOTAL_LIMIT = 6000
 FIELD_VALUE_LIMIT = 1024
 FIBER_RELEASE_API = "https://api.github.com/repos/nervosnetwork/fiber/releases/latest"
 FIBER_RELEASE_BASE = "https://github.com/nervosnetwork/fiber/releases/tag/"
+FIBER_PULL_BASE = "https://github.com/nervosnetwork/fiber/pull/"
 
 # Mirrors tests/smoke_failure_class.py. The report runs as a plain script where
 # the tests directory is not importable, so the value is repeated here; a unit
@@ -220,6 +221,8 @@ def collect_report(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
         "failure_class": env.get(FAILURE_CLASS_ENV, "").strip(),
         "branch": env.get("CCH_REPORT_BRANCH", "unknown"),
         "fiber_source": env.get("CCH_REPORT_FIBER_SOURCE", "unknown"),
+        "fiber_pr_number": env.get("CCH_REPORT_FIBER_PR_NUMBER", ""),
+        "fiber_pr_commit": env.get("CCH_REPORT_FIBER_PR_COMMIT", ""),
         "fnn_version": env.get("CCH_REPORT_FNN_VERSION", "unknown"),
         "fnn_package": env.get("CCH_REPORT_FNN_PACKAGE", "unknown"),
         "fnn_check": fnn_check or {},
@@ -256,14 +259,28 @@ def _fnn_version_mismatch(report: Mapping[str, Any]) -> bool:
 
 
 def _fiber_version_summary(report: Mapping[str, Any]) -> str:
-    """Show the installed release once; latest metadata never replaces it."""
+    """Show the installed version and its release or verified PR provenance."""
     version = report.get("fnn_version")
+    source = report.get("fiber_source")
     tag = re.search(r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)\b", str(version))
-    if not tag or report.get("fiber_source") != "release":
-        return (
-            f"`{_truncate(_md(version), 100)}`"
-            f" · {_truncate(_md(report.get('fiber_source')), 80)}"
-        )
+    version_text = f"`{_truncate(_md(version), 100)}`"
+    if source == "pr":
+        check = report.get("fnn_check", {})
+        if check.get("status") != "verified":
+            return version_text
+        number = report.get("fiber_pr_number", "")
+        commit = report.get("fiber_pr_commit")
+        if (
+            tag
+            and commit
+            and commit == check.get("expected_commit")
+            and re.fullmatch(r"[1-9][0-9]*", number)
+        ):
+            return f"`v{tag[1]} ({commit[:7]})` · [PR #{number}]({FIBER_PULL_BASE}{number})"
+        return f"{version_text} · PR source needs review"
+
+    if not tag or source != "release":
+        return f"{version_text} · {_truncate(_md(source), 80)}"
     installed = tag[1]
     text = f"[{installed} release]({FIBER_RELEASE_BASE}v{installed})"
     latest = str(report.get("fnn_latest_tag", ""))

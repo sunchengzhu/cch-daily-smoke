@@ -91,6 +91,34 @@ def test_matching_release_is_shown_once_without_node_inventory():
     assert not re.search(r"[\u4e00-\u9fff]", rendered + summary)
 
 
+@pytest.mark.parametrize(
+    ("status", "expected_commit", "show_pr", "suffix"),
+    [
+        ("verified", "54669b4", True, ""),
+        ("verified", "abcdef0", False, " · PR source needs review"),
+        ("version-mismatch", "54669b4", False, ""),
+    ],
+)
+def test_pr_build_provenance_requires_the_verified_commit(status, expected_commit, show_pr, suffix):
+    actual_commit = expected_commit if status == "verified" else "abcdef0"
+    version = f"fnn Fiber v0.11.0-rc1 ({actual_commit} 2026-11-30)"
+    env = complete_env()
+    env.update({
+        "CCH_REPORT_FIBER_SOURCE": "pr",
+        "CCH_REPORT_FIBER_PR_NUMBER": "1812",
+        "CCH_REPORT_FIBER_PR_COMMIT": "54669b4",
+        "CCH_REPORT_FNN_VERSION": version,
+        "CCH_REPORT_FNN_CHECK": json.dumps({"status": status, "expected_commit": expected_commit}),
+    })
+    overview = fields_by_name(report.payload_from_env(env))["Run overview"]
+    summary = github_summary(env)
+    compact = "`v0.11.0-rc1 (54669b4)` · [PR #1812](https://github.com/nervosnetwork/fiber/pull/1812)"
+
+    expected = compact if show_pr else f"`{version}`{suffix}"
+    assert f"Fiber {expected}" in overview.splitlines()
+    assert f"| Fiber | {expected} |" in summary.splitlines()
+
+
 def test_same_tag_rpc_commit_mismatch_keeps_the_actual_difference():
     env = version_env()
     check = json.loads(env["CCH_REPORT_FNN_CHECK"])
