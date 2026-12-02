@@ -26,9 +26,14 @@ FAILURE_COLOR = 0xE74C3C
 ENVIRONMENT_COLOR = 0xE67E22
 EMBED_TOTAL_LIMIT = 6000
 FIELD_VALUE_LIMIT = 1024
-FIBER_RELEASE_API = "https://api.github.com/repos/nervosnetwork/fiber/releases/latest"
+FIBER_REPO_API = "https://api.github.com/repos/nervosnetwork/fiber"
+FIBER_RELEASE_API = f"{FIBER_REPO_API}/releases/latest"
 FIBER_RELEASE_BASE = "https://github.com/nervosnetwork/fiber/releases/tag/"
 FIBER_PULL_BASE = "https://github.com/nervosnetwork/fiber/pull/"
+FIBER_VERSION = re.compile(
+    r"(?:fnn Fiber )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)"
+    r" \((?P<commit>[0-9a-fA-F]{7,40})(?: [^()]*)?\)"
+)
 
 # Mirrors tests/smoke_failure_class.py. The report runs as a plain script where
 # the tests directory is not importable, so the value is repeated here; a unit
@@ -220,12 +225,14 @@ def collect_report(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
         "job_result": env.get("CCH_REPORT_JOB_RESULT", "unknown"),
         "failure_class": env.get(FAILURE_CLASS_ENV, "").strip(),
         "branch": env.get("CCH_REPORT_BRANCH", "unknown"),
-        "fiber_source": env.get("CCH_REPORT_FIBER_SOURCE", "unknown"),
         "fiber_pr_number": env.get("CCH_REPORT_FIBER_PR_NUMBER", ""),
         "fiber_pr_commit": env.get("CCH_REPORT_FIBER_PR_COMMIT", ""),
         "fnn_version": env.get("CCH_REPORT_FNN_VERSION", "unknown"),
         "fnn_package": env.get("CCH_REPORT_FNN_PACKAGE", "unknown"),
         "fnn_check": fnn_check or {},
+        "fnn_release_tag": env.get("CCH_REPORT_FNN_RELEASE_TAG", ""),
+        "fnn_release_commit": env.get("CCH_REPORT_FNN_RELEASE_COMMIT", ""),
+        "fnn_pr_number": env.get("CCH_REPORT_FNN_PR_NUMBER", ""),
         "fnn_latest_tag": env.get("CCH_REPORT_FNN_LATEST_TAG", ""),
         "total_seconds": env.get("CCH_REPORT_TOTAL_SECONDS"),
         "scheduled_date": env.get("CCH_REPORT_SCHEDULED_DATE"),
@@ -259,30 +266,31 @@ def _fnn_version_mismatch(report: Mapping[str, Any]) -> bool:
 
 
 def _fiber_version_summary(report: Mapping[str, Any]) -> str:
-    """Show the installed version and its release or verified PR provenance."""
+    """Format the observed version with confirmed release or PR metadata."""
     version = report.get("fnn_version")
-    source = report.get("fiber_source")
-    tag = re.search(r"\bv?([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)\b", str(version))
-    version_text = f"`{_truncate(_md(version), 100)}`"
-    if source == "pr":
-        check = report.get("fnn_check", {})
-        if check.get("status") != "verified":
-            return version_text
-        number = report.get("fiber_pr_number", "")
-        commit = report.get("fiber_pr_commit")
-        if (
-            tag
-            and commit
-            and commit == check.get("expected_commit")
-            and re.fullmatch(r"[1-9][0-9]*", number)
-        ):
-            return f"`v{tag[1]} ({commit[:7]})` · [PR #{number}]({FIBER_PULL_BASE}{number})"
-        return f"{version_text} · PR source needs review"
+    observed = FIBER_VERSION.fullmatch(_text(version))
+    if not observed:
+        return f"`{_truncate(_md(version), 100)}`"
 
-    if not tag or source != "release":
-        return f"{version_text} · {_truncate(_md(source), 80)}"
-    installed = tag[1]
-    text = f"[{installed} release]({FIBER_RELEASE_BASE}v{installed})"
+    installed, commit = observed.group("version", "commit")
+    tag = f"v{installed}"
+    if report.get("fnn_release_tag") != tag or not _matches_release_commit(
+        commit, report.get("fnn_release_commit")
+    ):
+        text = f"`{tag} ({commit[:7]})`"
+        number = report.get("fnn_pr_number")
+        check = report.get("fnn_check", {})
+        if (
+            not number
+            and check.get("status") == "verified"
+            and report.get("fiber_pr_commit") == check.get("expected_commit") == commit
+        ):
+            number = report.get("fiber_pr_number")
+        if isinstance(number, str) and re.fullmatch(r"[1-9][0-9]*", number):
+            text += f" · [PR #{number}]({FIBER_PULL_BASE}{number})"
+        return text
+
+    text = f"[{installed} release]({FIBER_RELEASE_BASE}{tag})"
     latest = str(report.get("fnn_latest_tag", ""))
     if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", latest):
         latest_numbers = tuple(map(int, latest[1:].split(".")))
@@ -324,24 +332,71 @@ def _fnn_version_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def check_latest_fiber_release() -> str:
-    """Read release metadata independently of verification; never install it."""
+def _fiber_api_json(url: str) -> Any:
     request = urllib.request.Request(
-        FIBER_RELEASE_API,
+        url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "cch-daily-smoke/1.0"},
     )
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
-            release = json.loads(response.read())
-        tag = release.get("tag_name", "")
-        if release.get("prerelease") or release.get("draft") or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-            raise ValueError("release is not a stable version")
-    except (OSError, ValueError, AttributeError, TypeError):
-        tag = ""
+            return json.loads(response.read())
+    except (OSError, ValueError):
+        return None
+
+
+def _matches_release_commit(observed_commit: str, release_commit: Any) -> bool:
+    return (
+        isinstance(release_commit, str)
+        and re.fullmatch(r"[0-9a-fA-F]{40}", release_commit) is not None
+        and release_commit.lower().startswith(observed_commit.lower())
+    )
+
+
+def _latest_fiber_release_tag() -> str:
+    release = _fiber_api_json(FIBER_RELEASE_API)
+    if isinstance(release, Mapping) and not (release.get("prerelease") or release.get("draft")):
+        tag = release.get("tag_name")
+        if isinstance(tag, str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            return tag
+    return ""
+
+
+def check_latest_fiber_release() -> str:
+    """Read the latest stable release independently of version verification."""
+    tag = _latest_fiber_release_tag()
     with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
         output.write(f"CCH_REPORT_FNN_LATEST_TAG={tag}\n")
     print(f"Latest stable Fiber release: {tag or 'unavailable (informational only)'}")
     return tag
+
+
+def resolve_fiber_version() -> None:
+    """Look up provenance for the observed commit once for both reports."""
+    tag = release_commit = pr_number = ""
+    observed = FIBER_VERSION.fullmatch(_text(os.environ.get("CCH_REPORT_FNN_VERSION")))
+    if observed:
+        version, commit = observed.group("version", "commit")
+        observed_tag = f"v{version}"
+        release = _fiber_api_json(f"{FIBER_REPO_API}/releases/tags/{observed_tag}")
+        if isinstance(release, Mapping) and release.get("tag_name") == observed_tag and release.get("draft") is False:
+            # Release target_commitish may be a branch; resolve the tag itself.
+            tagged_commit = _fiber_api_json(f"{FIBER_REPO_API}/commits/refs/tags/{observed_tag}")
+            if isinstance(tagged_commit, Mapping) and _matches_release_commit(commit, tagged_commit.get("sha")):
+                tag, release_commit = observed_tag, tagged_commit["sha"]
+        if not tag:
+            pulls = _fiber_api_json(f"{FIBER_REPO_API}/commits/{commit}/pulls?per_page=2")
+            if isinstance(pulls, list) and len(pulls) == 1 and isinstance(pulls[0], Mapping):
+                number = pulls[0].get("number")
+                if type(number) is int and number > 0:
+                    pr_number = str(number)
+
+    with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as output:
+        output.write(
+            f"CCH_REPORT_FNN_RELEASE_TAG={tag}\n"
+            f"CCH_REPORT_FNN_RELEASE_COMMIT={release_commit}\n"
+            f"CCH_REPORT_FNN_PR_NUMBER={pr_number}\n"
+        )
+    check_latest_fiber_release()
 
 
 def _started_at(report: Mapping[str, Any]) -> datetime | None:
@@ -683,7 +738,11 @@ def main(argv: list[str] | None = None) -> None:
     modes.add_argument("--summary-only", action="store_true", help="Write the full GitHub Actions summary without sending Discord")
     modes.add_argument("--dry-run", action="store_true", help="Print the Discord payload without sending it")
     modes.add_argument("--check-latest-release", action="store_true", help="Write latest stable Fiber release metadata to GITHUB_ENV without upgrading")
+    modes.add_argument("--resolve-fiber-version", action="store_true", help="Write Fiber release and PR metadata to GITHUB_ENV")
     args = parser.parse_args(argv)
+    if args.resolve_fiber_version:
+        resolve_fiber_version()
+        return
     if args.check_latest_release:
         check_latest_fiber_release()
         return

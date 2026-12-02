@@ -74,9 +74,8 @@ jobs:
     env:
       CCH_SMOKE_ENABLED: "1"
       CCH_SMOKE_FNN_SOURCE: release
-      # The deployed RC1 build has a different commit from the tagged release asset.
-      CCH_SMOKE_FNN_EXPECTED_TAG: v0.11.0-rc1
-      CCH_SMOKE_FNN_EXPECTED_COMMIT: "54669b4"
+      CCH_SMOKE_FNN_EXPECTED_TAG: v0.11.0-rc2
+      CCH_SMOKE_FNN_EXPECTED_COMMIT: "b6f722f"
       CCH_SMOKE_FNN_CLI: /home/ckb/fiber-test/testnet/node1/fnn-cli
       CCH_SMOKE_F1_RPC: http://127.0.0.1:8227
       CCH_SMOKE_F2_RPC: http://127.0.0.1:8229
@@ -253,10 +252,6 @@ jobs:
       CCH_REPORT_STARTED_AT: ${{ needs.cch-daily-smoke.outputs.started_at }}
       CCH_REPORT_TRIGGER: ${{ github.event_name }}
       CCH_REPORT_BRANCH: ${{ github.ref_name }}
-      CCH_REPORT_FIBER_SOURCE: pr
-      # Keep the PR number paired with its own commit when updating the smoke build.
-      CCH_REPORT_FIBER_PR_NUMBER: "1812"
-      CCH_REPORT_FIBER_PR_COMMIT: "54669b4"
       CCH_REPORT_FNN_VERSION: ${{ needs.cch-daily-smoke.outputs.fnn_version }}
       CCH_REPORT_FNN_PACKAGE: ${{ needs.cch-daily-smoke.outputs.fnn_package }}
       CCH_REPORT_FNN_CHECK: ${{ needs.cch-daily-smoke.outputs.fnn_check }}
@@ -287,9 +282,10 @@ jobs:
       - uses: actions/checkout@v7
         continue-on-error: true
 
-      - name: Read latest stable Fiber release for the report
+      - name: Resolve Fiber version links for the report
         if: ${{ always() }}
-        run: python3 scripts/send_daily_smoke_report.py --check-latest-release
+        continue-on-error: true
+        run: python3 scripts/send_daily_smoke_report.py --resolve-fiber-version
 
       - name: Write detailed CI report
         if: ${{ always() }}

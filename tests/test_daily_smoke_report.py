@@ -36,8 +36,9 @@ def complete_env():
     return {
         "CCH_REPORT_JOB_RESULT": "success",
         "CCH_REPORT_BRANCH": "codex/report",
-        "CCH_REPORT_FIBER_SOURCE": "release",
-        "CCH_REPORT_FNN_VERSION": "v0.9.0",
+        "CCH_REPORT_FNN_VERSION": "fnn Fiber v0.9.0 (e6cb7ac 2026-08-06)",
+        "CCH_REPORT_FNN_RELEASE_TAG": "v0.9.0",
+        "CCH_REPORT_FNN_RELEASE_COMMIT": "e6cb7ac7770b1798a1ad5dfb9a8f4ae5db52036f",
         "CCH_REPORT_FNN_PACKAGE": "fnn-v0.9.0-x86_64-linux.tar.gz",
         "CCH_REPORT_TOTAL_SECONDS": "125.4",
         "CCH_REPORT_CHECKOUT_OUTCOME": "success",

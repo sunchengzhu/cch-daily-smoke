@@ -424,11 +424,13 @@ write("cch");
 这类人工操作使用；release 升级必须显式提供 `CCH_SMOKE_FNN_RELEASE_TAG`，
 不再自动挑选最新发布包。
 
-GitHub 报告和 Discord 消息统一使用英语。版本正常时仅显示一个已安装版本的
-release 链接；有更新正式版时，在同一行补充 latest 链接。版本检查失败时，标题
-显示 **Fiber version mismatch**，仅展开预期版本、不匹配组件的实际版本，以及支付
-场景是否尚未运行。完整节点、RPC 和 CLI 版本保留在校验日志里。最新 release
-查询失败不影响测试结果，也不会增加报告提示或触发自动升级。
+GitHub 报告和 Discord 消息统一使用英语。报告按实测版本和 commit 查询 GitHub。
+两者与官方发布标签一致时显示 release 链接，有更新的正式版时在同一行补充 latest
+链接。其他构建显示实测版本和短 commit，查到对应的 PR 时附上链接。GitHub 查询
+仅用于报告。
+
+版本检查失败时，标题显示 **Fiber version mismatch**，并列出预期版本、不匹配组件
+的实际版本，以及支付场景是否尚未运行。完整节点、RPC 和 CLI 版本保留在校验日志里。
 
 ## 验证内容
 
