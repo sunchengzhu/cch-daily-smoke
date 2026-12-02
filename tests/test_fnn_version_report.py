@@ -12,6 +12,11 @@ from scripts import send_daily_smoke_report as report
 from test_daily_smoke_report import complete_env, fields_by_name, github_summary
 
 
+RC2_TAG = "v0.11.0-rc2"
+RC2_COMMIT = "b6f722f5a5459f56bc253547a713de69e4443b02"
+RC2_RELEASE_LINK = "[0.11.0-rc2 release](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc2)"
+
+
 def version_env(*, mismatch=True):
     env = complete_env()
     env["CCH_REPORT_FNN_VERSION"] = "fnn Fiber v0.10.0 (d6868d1 2026-11-13)"
@@ -132,15 +137,12 @@ def test_matching_rc_release_is_linked_ahead_of_pr():
     env = complete_env()
     env.update({
         "CCH_REPORT_FNN_VERSION": "fnn Fiber v0.11.0-rc2 (b6f722f 2026-12-02)",
-        "CCH_REPORT_FNN_RELEASE_TAG": "v0.11.0-rc2",
-        "CCH_REPORT_FNN_RELEASE_COMMIT": "b6f722f" + "a" * 33,
+        "CCH_REPORT_FNN_RELEASE_TAG": RC2_TAG,
+        "CCH_REPORT_FNN_RELEASE_COMMIT": RC2_COMMIT,
         "CCH_REPORT_FNN_PR_NUMBER": "1812",
     })
 
-    assert_fiber_version(
-        env,
-        "[0.11.0-rc2 release](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc2)",
-    )
+    assert_fiber_version(env, RC2_RELEASE_LINK)
 
 
 @pytest.mark.parametrize("pr_number", ["", "1812"])
@@ -219,6 +221,27 @@ def test_release_lookup_is_bounded_and_never_installs_anything(monkeypatch, tmp_
     assert destination.read_text() == f"CCH_REPORT_FNN_LATEST_TAG={'v0.10.1' if not fail else ''}\n"
 
 
+def mock_fiber_api(monkeypatch, responses):
+    def open_response(request, *, timeout):
+        assert 0 < timeout <= 8
+        url = urlsplit(request.full_url)
+        assert url.netloc == "api.github.com"
+        if url.path.endswith("/pulls"):
+            assert url.query == "per_page=2"
+        data = responses[url.path]
+        if isinstance(data, OSError):
+            raise data
+        if isinstance(data, int):
+            raise urllib.error.HTTPError(request.full_url, data, "GitHub API error", None, None)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(data).encode()
+        return response
+
+    urlopen = mock.Mock(side_effect=open_response)
+    monkeypatch.setattr(report.urllib.request, "urlopen", urlopen)
+    return urlopen
+
+
 @pytest.mark.parametrize(
     ("tag_exists", "commit_matches", "pulls", "expected_pr"),
     [
@@ -235,7 +258,7 @@ def test_resolve_fiber_version_checks_the_tag_commit_then_pr(
     monkeypatch.setenv("GITHUB_ENV", str(destination))
     monkeypatch.setenv("CCH_REPORT_FNN_VERSION", "fnn Fiber v0.11.0-rc2 (b6f722f 2026-12-02)")
     tag = "v0.11.0-rc2"
-    observed_sha = "b6f722f" + "a" * 33
+    observed_sha = RC2_COMMIT
     different_sha = "abcdef0" + "a" * 33
     tag_path = f"/repos/nervosnetwork/fiber/releases/tags/{tag}"
     commit_path = f"/repos/nervosnetwork/fiber/commits/refs/tags/{tag}"
@@ -244,26 +267,13 @@ def test_resolve_fiber_version_checks_the_tag_commit_then_pr(
     responses = {
         tag_path: {
             "tag_name": tag, "draft": False, "prerelease": True, "target_commitish": "develop",
-        } if tag_exists else None,
+        } if tag_exists else 404,
         commit_path: {"sha": observed_sha if commit_matches else different_sha},
         pr_path: pulls,
         latest_path: {"tag_name": "v0.10.1", "draft": False, "prerelease": False},
     }
 
-    def open_response(request, *, timeout):
-        assert 0 < timeout <= 8
-        url = urlsplit(request.full_url)
-        if url.path == pr_path:
-            assert url.query == "per_page=2"
-        data = responses[url.path]
-        if data is None:
-            raise urllib.error.HTTPError(request.full_url, 404, "Not found", None, None)
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(data).encode()
-        return response
-
-    urlopen = mock.Mock(side_effect=open_response)
-    monkeypatch.setattr(report.urllib.request, "urlopen", urlopen)
+    urlopen = mock_fiber_api(monkeypatch, responses)
     report.main(["--resolve-fiber-version"])
 
     expected_paths = [tag_path]
@@ -279,6 +289,68 @@ def test_resolve_fiber_version_checks_the_tag_commit_then_pr(
         "CCH_REPORT_FNN_PR_NUMBER": expected_pr,
         "CCH_REPORT_FNN_LATEST_TAG": "v0.10.1",
     }
+
+
+@pytest.mark.parametrize(
+    ("release_response", "tag_response", "observed_commit", "use_recorded"),
+    [
+        pytest.param(403, 403, RC2_COMMIT[:7], True, id="rate-limit"),
+        pytest.param(429, 429, RC2_COMMIT[:7], True, id="too-many-requests"),
+        pytest.param(503, 503, RC2_COMMIT[:7], True, id="service-unavailable"),
+        pytest.param(TimeoutError(), TimeoutError(), RC2_COMMIT[:7], True, id="network-timeout"),
+        pytest.param(
+            {"tag_name": RC2_TAG, "draft": False}, 403, RC2_COMMIT[:7], True,
+            id="tag-endpoint-unavailable",
+        ),
+        pytest.param(403, {"sha": RC2_COMMIT}, RC2_COMMIT, True, id="release-endpoint-unavailable"),
+        pytest.param(404, 403, RC2_COMMIT[:7], False, id="deleted-release"),
+        pytest.param(403, 404, RC2_COMMIT[:7], False, id="deleted-tag"),
+        pytest.param(
+            {"tag_name": RC2_TAG, "draft": True}, 403, RC2_COMMIT[:7], False, id="draft-release",
+        ),
+        pytest.param(
+            {"tag_name": "v0.11.0-rc1", "draft": False}, 403, RC2_COMMIT[:7], False,
+            id="different-live-release-tag",
+        ),
+        pytest.param(
+            403, {"sha": "abcdef0" + "a" * 33}, RC2_COMMIT[:7], False, id="different-live-tag-commit",
+        ),
+        pytest.param(
+            403, {"sha": RC2_COMMIT[:7] + "a" * 33}, RC2_COMMIT[:7], False,
+            id="different-live-tag-commit-with-same-prefix",
+        ),
+        pytest.param(403, 403, "abcdef0", False, id="different-observed-commit"),
+    ],
+)
+def test_resolve_fiber_version_uses_recorded_rc2_release_only_when_supported(
+    monkeypatch, tmp_path, release_response, tag_response, observed_commit, use_recorded,
+):
+    destination = tmp_path / "env"
+    version = f"fnn Fiber {RC2_TAG} ({observed_commit} 2026-12-02)"
+    monkeypatch.setenv("GITHUB_ENV", str(destination))
+    monkeypatch.setenv("CCH_REPORT_FNN_VERSION", version)
+    repo = "/repos/nervosnetwork/fiber"
+    tag_path = f"{repo}/commits/refs/tags/{RC2_TAG}"
+    pr_path = f"{repo}/commits/{observed_commit}/pulls"
+    urlopen = mock_fiber_api(monkeypatch, {
+        f"{repo}/releases/tags/{RC2_TAG}": release_response,
+        tag_path: tag_response,
+        pr_path: [],
+        f"{repo}/releases/latest": 403,
+    })
+
+    report.main(["--resolve-fiber-version"])
+
+    metadata = dict(line.split("=", 1) for line in destination.read_text().splitlines())
+    assert metadata["CCH_REPORT_FNN_RELEASE_TAG"] == (RC2_TAG if use_recorded else "")
+    assert metadata["CCH_REPORT_FNN_RELEASE_COMMIT"] == (RC2_COMMIT if use_recorded else "")
+    called_paths = [urlsplit(call.args[0].full_url).path for call in urlopen.call_args_list]
+    assert (pr_path in called_paths) != use_recorded
+    if not RC2_COMMIT.startswith(observed_commit):
+        assert tag_path not in called_paths
+    env = {**complete_env(), **metadata, "CCH_REPORT_FNN_VERSION": version}
+    expected = RC2_RELEASE_LINK if use_recorded else f"`{RC2_TAG} ({observed_commit[:7]})`"
+    assert_fiber_version(env, expected)
 
 
 def test_version_field_preserves_discord_limits():

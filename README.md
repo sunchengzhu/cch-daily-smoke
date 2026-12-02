@@ -426,8 +426,8 @@ write("cch");
 
 GitHub 报告和 Discord 消息统一使用英语。报告按实测版本和 commit 查询 GitHub。
 两者与官方发布标签一致时显示 release 链接，有更新的正式版时在同一行补充 latest
-链接。其他构建显示实测版本和短 commit，查到对应的 PR 时附上链接。GitHub 查询
-仅用于报告。
+链接。GitHub 查询暂时不可用时，已记录的发布标签和 commit 仍可用于生成链接。
+其他构建显示实测版本和短 commit，查到对应的 PR 时附上链接。GitHub 查询仅用于报告。
 
 版本检查失败时，标题显示 **Fiber version mismatch**，并列出预期版本、不匹配组件
 的实际版本，以及支付场景是否尚未运行。完整节点、RPC 和 CLI 版本保留在校验日志里。

@@ -30,6 +30,10 @@ FIBER_REPO_API = "https://api.github.com/repos/nervosnetwork/fiber"
 FIBER_RELEASE_API = f"{FIBER_REPO_API}/releases/latest"
 FIBER_RELEASE_BASE = "https://github.com/nervosnetwork/fiber/releases/tag/"
 FIBER_PULL_BASE = "https://github.com/nervosnetwork/fiber/pull/"
+# Published releases verified against their tag refs, for use during API outages.
+VERIFIED_FIBER_RELEASE_COMMITS = {
+    "v0.11.0-rc2": "b6f722f5a5459f56bc253547a713de69e4443b02",
+}
 FIBER_VERSION = re.compile(
     r"(?:fnn Fiber )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)"
     r" \((?P<commit>[0-9a-fA-F]{7,40})(?: [^()]*)?\)"
@@ -340,6 +344,9 @@ def _fiber_api_json(url: str) -> Any:
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
             return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        # An authoritative 404 must not trigger the release fallback.
+        return {} if exc.code == 404 else None
     except (OSError, ValueError):
         return None
 
@@ -370,6 +377,32 @@ def check_latest_fiber_release() -> str:
     return tag
 
 
+def _resolve_release_commit(tag: str, observed_commit: str) -> str:
+    recorded_commit = VERIFIED_FIBER_RELEASE_COMMITS.get(tag, "")
+    fallback = recorded_commit if _matches_release_commit(observed_commit, recorded_commit) else ""
+    release = _fiber_api_json(f"{FIBER_REPO_API}/releases/tags/{tag}")
+    if release is None:
+        if not fallback:
+            return ""
+    elif (
+        not isinstance(release, Mapping)
+        or release.get("tag_name") != tag
+        or release.get("draft") is not False
+    ):
+        return ""
+
+    # Release target_commitish may be a branch; resolve the tag itself.
+    tagged_commit = _fiber_api_json(f"{FIBER_REPO_API}/commits/refs/tags/{tag}")
+    if tagged_commit is None:
+        return fallback
+    sha = tagged_commit.get("sha") if isinstance(tagged_commit, Mapping) else None
+    if not isinstance(sha, str) or not _matches_release_commit(observed_commit, sha):
+        return ""
+    if release is None and sha.lower() != fallback:
+        return ""
+    return sha
+
+
 def resolve_fiber_version() -> None:
     """Look up provenance for the observed commit once for both reports."""
     tag = release_commit = pr_number = ""
@@ -377,13 +410,10 @@ def resolve_fiber_version() -> None:
     if observed:
         version, commit = observed.group("version", "commit")
         observed_tag = f"v{version}"
-        release = _fiber_api_json(f"{FIBER_REPO_API}/releases/tags/{observed_tag}")
-        if isinstance(release, Mapping) and release.get("tag_name") == observed_tag and release.get("draft") is False:
-            # Release target_commitish may be a branch; resolve the tag itself.
-            tagged_commit = _fiber_api_json(f"{FIBER_REPO_API}/commits/refs/tags/{observed_tag}")
-            if isinstance(tagged_commit, Mapping) and _matches_release_commit(commit, tagged_commit.get("sha")):
-                tag, release_commit = observed_tag, tagged_commit["sha"]
-        if not tag:
+        release_commit = _resolve_release_commit(observed_tag, commit)
+        if release_commit:
+            tag = observed_tag
+        else:
             pulls = _fiber_api_json(f"{FIBER_REPO_API}/commits/{commit}/pulls?per_page=2")
             if isinstance(pulls, list) and len(pulls) == 1 and isinstance(pulls[0], Mapping):
                 number = pulls[0].get("number")
