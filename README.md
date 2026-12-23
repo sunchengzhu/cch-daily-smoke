@@ -390,8 +390,11 @@ python scripts/ensure_lnd_liquidity.py
 ```
 
 若现有 `lnd-a ↔ lnd-b` 通道因 peer 断连而 inactive，该步骤会先按
-`lnd-a` 实时公钥重连 `lnd-b`，最多等待 30 秒恢复 active；仍未恢复则失败，
-不会创建新通道。
+`lnd-a` 实时公钥重连 `lnd-b`（兼容并发重连返回的 `already connected`），最多等待 30 秒
+直到 `lnd-a` 与 `lnd-b` 双侧都恢复 `active=true`；若仍未恢复则打印两节点同步与 peer/通道
+诊断信息并失败，不会创建或关闭通道。在每日 workflow 中，该步骤失败仅会跳过依赖
+`lnd-a ↔ lnd-b` 的 `Local CCH` 场景，独立的 `FiberSwap` 场景仍会继续执行，最后由汇总步骤
+将整次运行标记为失败。
 
 当 `lnd-b` 可支付余额低于 `CCH_SMOKE_LND_MIN_SPENDABLE_SATS` 时，该步骤从
 `lnd-a` 一次转入至少 `CCH_SMOKE_LND_TOPUP_SATS`；业务 smoke 本身不会再补充或

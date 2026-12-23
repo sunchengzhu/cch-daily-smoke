@@ -56,27 +56,42 @@ def test_smoke_scenarios_finish_before_the_job_is_failed():
     job = workflow.split("  cch-daily-smoke:\n", 1)[1].split("\n  report:\n", 1)[0]
 
     assert (
-        job.index("id: local_cch")
+        job.index("id: verify_fnn")
+        < job.index("id: lnd_liquidity")
+        < job.index("id: relay_connectivity")
+        < job.index("id: local_cch")
         < job.index("id: fiberswap_direct")
         < job.index("id: fiberswap_relay")
         < job.index("id: cleanup_auth")
         < job.index("id: report_metadata")
         < job.index("name: Evaluate smoke outcomes")
     )
+
+    liquidity_step = job.split("      - name: Ensure LND outbound liquidity\n", 1)[1].split(
+        "      - name:", 1
+    )[0]
+    assert "continue-on-error: true" in liquidity_step
+
+    local_step = job.split("      - name: Run local CCH smoke\n", 1)[1].split(
+        "      - name:", 1
+    )[0]
+    assert "continue-on-error: true" in local_step
+    assert "if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}" in local_step
+
     for name in (
-        "Run local CCH smoke",
+        "Prepare relay peer connectivity",
         "Run FiberSwap CCH smoke (direct Lightning channel)",
         "Run FiberSwap CCH smoke (via relay LND)",
     ):
         step = job.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
         assert "continue-on-error: true" in step
-        if name != "Run local CCH smoke":
-            assert "if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}" in step
+        assert "if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}" in step
+        assert "steps.lnd_liquidity.outcome" not in step
 
     final_step = job.split("      - name: Evaluate smoke outcomes\n", 1)[1]
-    assert "if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}" in final_step
-    for scenario in ("local_cch", "fiberswap_direct", "fiberswap_relay"):
-        assert f"steps.{scenario}.outcome" in final_step
+    assert "if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}" in final_step
+    for step_id in ("lnd_liquidity", "local_cch", "fiberswap_direct", "fiberswap_relay"):
+        assert f"steps.{step_id}.outcome" in final_step
     assert '!= "success"' in final_step
     assert "exit 1" in final_step
     assert "continue-on-error:" not in final_step
