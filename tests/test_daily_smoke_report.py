@@ -299,6 +299,31 @@ def test_one_failed_smoke_still_reports_the_other_completed_scenarios(failed_sce
     assert all("Skipped" not in line for line in lines)
 
 
+def test_local_lnd_liquidity_failure_still_reports_completed_fiberswap_scenarios():
+    env = complete_env()
+    env.update(
+        {
+            "CCH_REPORT_JOB_RESULT": "failure",
+            "CCH_REPORT_LIQUIDITY_OUTCOME": "failure",
+            "CCH_REPORT_LOCAL_OUTCOME": "skipped",
+            "CCH_REPORT_LOCAL_JSON": "",
+        }
+    )
+
+    payload = report.payload_from_env(env)
+    embed = payload["embeds"][0]
+    fields = fields_by_name(payload)
+    local, direct, relay = fields["Scenarios"].splitlines()
+
+    assert embed["color"] == report.FAILURE_COLOR
+    assert embed["title"].startswith("❌")
+    assert "2/3 smoke scenarios passed; workflow did not pass." in embed["description"]
+    assert "❌ LND liquidity" in fields["Checks"]
+    assert "⏭️ Local CCH · Skipped" in local
+    assert "✅ FiberSwap · direct LND · Passed" in direct
+    assert "✅ FiberSwap · via relay LND · Passed" in relay
+
+
 def test_cancelled_run_does_not_claim_skipped_scenarios_passed():
     env = complete_env()
     env.update({

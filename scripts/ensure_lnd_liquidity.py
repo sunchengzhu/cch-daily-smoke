@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Ensure lnd-b has a reusable outbound-liquidity buffer before smoke runs."""
 
+from __future__ import annotations
+
 import argparse
+import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -16,12 +20,202 @@ if str(TESTS_DIR) not in sys.path:
 from test_cch_daily_smoke import (  # noqa: E402
     CchSmokeConfig,
     lnd_b_liquidity,
+    lncli_json,
     top_up_lnd_b_if_needed,
 )
 
 
 LOAD_HEADROOM_RATIO = 0.20
 MIN_LOAD_HEADROOM_SATS = 100_000
+PEER_RECONNECT_WAIT_SECONDS = 30
+PEER_RECONNECT_POLL_SECONDS = 2
+
+
+def _summarize_node_info(
+    info: dict | None, error: Exception | None = None
+) -> str:
+    if error is not None:
+        return f"error={error}"
+    if not isinstance(info, dict):
+        return "unavailable"
+    return (
+        f"synced_to_chain={info.get('synced_to_chain')}, "
+        f"synced_to_graph={info.get('synced_to_graph')}, "
+        f"block_height={info.get('block_height')}, "
+        f"peers={info.get('num_peers')}, "
+        f"active_channels={info.get('num_active_channels')}, "
+        f"inactive_channels={info.get('num_inactive_channels')}"
+    )
+
+
+def _summarize_channels(channels: list[dict]) -> list[dict]:
+    return [
+        {
+            "chan_id": channel.get("chan_id"),
+            "channel_point": channel.get("channel_point"),
+            "active": channel.get("active"),
+        }
+        for channel in channels
+    ]
+
+
+def _safe_lncli(
+    config, node_name: str, args: list[str]
+) -> tuple[dict | None, Exception | None]:
+    try:
+        return lncli_json(config, node_name, args), None
+    except Exception as exc:
+        return None, exc
+
+
+def _collect_local_lnd_diagnostics(
+    config,
+    lnd_a_pubkey: str,
+    lnd_b_pubkey: str,
+    b_channels: list[dict],
+    a_channels: list[dict],
+) -> str:
+    a_info, a_info_err = _safe_lncli(config, "lnd-a", ["getinfo"])
+    b_info, b_info_err = _safe_lncli(config, "lnd-b", ["getinfo"])
+    b_peers, b_peers_err = _safe_lncli(config, "lnd-b", ["listpeers"])
+    a_peers, a_peers_err = _safe_lncli(config, "lnd-a", ["listpeers"])
+
+    b_sees_a = (
+        f"error={b_peers_err}"
+        if b_peers_err is not None
+        else any(
+            peer.get("pub_key") == lnd_a_pubkey
+            for peer in (b_peers or {}).get("peers", [])
+        )
+    )
+    a_sees_b = (
+        f"error={a_peers_err}"
+        if a_peers_err is not None
+        else any(
+            peer.get("pub_key") == lnd_b_pubkey
+            for peer in (a_peers or {}).get("peers", [])
+        )
+    )
+    return (
+        f"lnd-a=({_summarize_node_info(a_info, a_info_err)}), "
+        f"lnd-b=({_summarize_node_info(b_info, b_info_err)}), "
+        f"lnd-b_sees_lnd-a={b_sees_a}, "
+        f"lnd-a_sees_lnd-b={a_sees_b}, "
+        f"lnd-b_channels={json.dumps(_summarize_channels(b_channels), sort_keys=True)}, "
+        f"lnd-a_channels={json.dumps(_summarize_channels(a_channels), sort_keys=True)}"
+    )
+
+
+def _both_sides_active(b_channels: list[dict], a_channels: list[dict]) -> bool:
+    b_active = [channel for channel in b_channels if channel.get("active")]
+    if not b_active:
+        return False
+    target_points = {
+        channel.get("channel_point")
+        for channel in b_active
+        if channel.get("channel_point")
+    }
+    return any(
+        channel.get("active")
+        and (not target_points or channel.get("channel_point") in target_points)
+        for channel in a_channels
+    )
+
+
+def ensure_local_lnd_peer(config) -> None:
+    """Reconnect the existing lnd-b <-> lnd-a channel after a peer disconnect."""
+
+    lnd_a_pubkey = lncli_json(config, "lnd-a", ["getinfo"])["identity_pubkey"]
+    lnd_b_pubkey = lncli_json(config, "lnd-b", ["getinfo"])["identity_pubkey"]
+
+    def matching_channels(node_name: str, remote_pubkey: str) -> list[dict]:
+        return [
+            channel
+            for channel in lncli_json(config, node_name, ["listchannels"]).get(
+                "channels", []
+            )
+            if channel.get("remote_pubkey") == remote_pubkey
+            and (
+                config.lnd_channel_id is None
+                or channel.get("chan_id") == config.lnd_channel_id
+            )
+        ]
+
+    b_channels = matching_channels("lnd-b", lnd_a_pubkey)
+    if not b_channels:
+        return
+    a_channels = matching_channels("lnd-a", lnd_b_pubkey)
+    if _both_sides_active(b_channels, a_channels):
+        return
+
+    peers = lncli_json(config, "lnd-b", ["listpeers"]).get("peers", [])
+    peer_connected = any(peer.get("pub_key") == lnd_a_pubkey for peer in peers)
+    connect_note = "peer already listed on lnd-b"
+    if not peer_connected:
+        address = (
+            os.environ.get("CCH_SMOKE_LND_A_PEER_ADDR", "").strip()
+            or f"{config.lnd_a_container}:9735"
+        )
+        print(
+            f"[lnd-liquidity] channel inactive; reconnecting lnd-b to "
+            f"lnd-a at {address}",
+            flush=True,
+        )
+        try:
+            lncli_json(
+                config,
+                "lnd-b",
+                ["connect", "--perm", f"{lnd_a_pubkey}@{address}"],
+            )
+            connect_note = f"reconnected lnd-b to lnd-a at {address}"
+        except AssertionError as exc:
+            if "already connected to peer" in str(exc).lower():
+                print(
+                    "[lnd-liquidity] lnd-b is already connected to lnd-a; "
+                    "waiting for channel activation",
+                    flush=True,
+                )
+                connect_note = "already connected to peer during connect race"
+            else:
+                diagnostics = _collect_local_lnd_diagnostics(
+                    config, lnd_a_pubkey, lnd_b_pubkey, b_channels, a_channels
+                )
+                print(f"[lnd-liquidity] diagnostics: {diagnostics}", flush=True)
+                raise RuntimeError(
+                    f"failed to reconnect lnd-b to lnd-a at {address}: {exc}; "
+                    f"diagnostics: {diagnostics}"
+                ) from exc
+    else:
+        print(
+            "[lnd-liquidity] channel inactive while lnd-a is already listed in "
+            "lnd-b peers; waiting for channel activation",
+            flush=True,
+        )
+
+    deadline = time.monotonic() + PEER_RECONNECT_WAIT_SECONDS
+    while True:
+        b_channels = matching_channels("lnd-b", lnd_a_pubkey)
+        a_channels = matching_channels("lnd-a", lnd_b_pubkey)
+        if _both_sides_active(b_channels, a_channels):
+            print(
+                "[lnd-liquidity] local LND channel active on both lnd-a and lnd-b",
+                flush=True,
+            )
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(PEER_RECONNECT_POLL_SECONDS, remaining))
+
+    diagnostics = _collect_local_lnd_diagnostics(
+        config, lnd_a_pubkey, lnd_b_pubkey, b_channels, a_channels
+    )
+    print(f"[lnd-liquidity] diagnostics: {diagnostics}", flush=True)
+    raise RuntimeError(
+        "lnd-b <-> lnd-a channel remained inactive after waiting "
+        f"({connect_note}); inspect both nodes before attempting a payment; "
+        f"diagnostics: {diagnostics}"
+    )
 
 
 def minimum_spendable_for_load(
@@ -105,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+    ensure_local_lnd_peer(config)
     before = lnd_b_liquidity(config)
     print(
         "[lnd-liquidity] preflight: "

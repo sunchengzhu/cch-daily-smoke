@@ -174,15 +174,18 @@ jobs:
 
       - name: Ensure LND outbound liquidity
         id: lnd_liquidity
+        continue-on-error: true
         run: python scripts/ensure_lnd_liquidity.py
 
       - name: Prepare relay peer connectivity
         id: relay_connectivity
+        if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}
         continue-on-error: true
         run: python scripts/prepare_relay_connectivity.py
 
       - name: Run local CCH smoke
         id: local_cch
+        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
         continue-on-error: true
         run: |
           python -m pytest -q -s --no-header \
@@ -190,7 +193,7 @@ jobs:
 
       - name: Run FiberSwap CCH smoke (direct Lightning channel)
         id: fiberswap_direct
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}
         continue-on-error: true
         run: |
           python -m pytest -q -s --no-header \
@@ -198,7 +201,7 @@ jobs:
 
       - name: Run FiberSwap CCH smoke (via relay LND)
         id: fiberswap_relay
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}
         continue-on-error: true
         env:
           CCH_FIBER_SWAP_RELAY_SMOKE_ENABLED: "1"
@@ -226,15 +229,16 @@ jobs:
           fi
 
       - name: Evaluate smoke outcomes
-        if: ${{ !cancelled() && steps.lnd_liquidity.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.verify_fnn.outcome == 'success' }}
         env:
+          LIQUIDITY_OUTCOME: ${{ steps.lnd_liquidity.outcome }}
           LOCAL_OUTCOME: ${{ steps.local_cch.outcome }}
           DIRECT_OUTCOME: ${{ steps.fiberswap_direct.outcome }}
           RELAY_OUTCOME: ${{ steps.fiberswap_relay.outcome }}
         run: |
-          echo "Smoke outcomes: local=$LOCAL_OUTCOME, direct=$DIRECT_OUTCOME, relay=$RELAY_OUTCOME"
-          if [[ "$LOCAL_OUTCOME" != "success" || "$DIRECT_OUTCOME" != "success" || "$RELAY_OUTCOME" != "success" ]]; then
-            echo "::error::At least one smoke scenario failed or did not run."
+          echo "Smoke outcomes: liquidity=$LIQUIDITY_OUTCOME, local=$LOCAL_OUTCOME, direct=$DIRECT_OUTCOME, relay=$RELAY_OUTCOME"
+          if [[ "$LIQUIDITY_OUTCOME" != "success" || "$LOCAL_OUTCOME" != "success" || "$DIRECT_OUTCOME" != "success" || "$RELAY_OUTCOME" != "success" ]]; then
+            echo "::error::Local LND liquidity preflight or at least one smoke scenario failed or did not run."
             exit 1
           fi
 
