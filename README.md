@@ -27,7 +27,7 @@ GitHub 接受后，后续检查直接退出。GitHub 原生 **10:17** `schedule`
 普通手动运行不占用当天日报名额。服务器开机补触发只处理当天已到点的任务。
 
 GitHub Actions 的 **Summary** 页面保存完整报告：`Daily smoke report` 汇总计划时间、
-实际开始时间及延迟、FNN 来源/版本/包、总耗时、检查状态，以及三组 smoke 的金额、
+实际开始时间及延迟、Fiber release 链接、总耗时、检查状态，以及三组 smoke 的金额、
 手续费和净变化；烟测 job 的摘要逐笔展示支付路径、payment hash、验证结果和两端通道
 余额的 Before/After/Change。每笔验证成功就追加明细，即使后续 FLOW 失败也会保留已完成
 的结果；失败阶段和未运行场景会显示在汇总里，具体错误可打开对应步骤日志查看。
@@ -244,7 +244,7 @@ workflow 会固定下面这些值，以保证测试命中刚刚验证过的节�
 | `CCH_FIBER_SWAP_LND_REMOTE_PUBKEY` | `03c7796e…6290d` | FiberSwap CCH LND 身份公钥 |
 | `CCH_FIBER_SWAP_LND_CHANNEL_POINT` | `70fdfd0d…f37c35:1` | 唯一允许使用的 `lnd-d ↔ FiberSwap CCH LND` 私有通道 outpoint |
 | `CCH_FIBER_SWAP_BOTTLE_PUBKEY` | `02b6d4e3…02be71` | Bottle (Fiber trampoline) 的公钥 |
-| `CCH_FIBER_SWAP_FIBER_CHANNEL_ID` | `0x4b6513e2…ed5536` | `fiber2 ↔ Bottle (Fiber trampoline)` cWBTC 通道 |
+| `CCH_FIBER_SWAP_FIBER_CHANNEL_ID` | `0x27415e31…2582c4` | `fiber2 ↔ Bottle (Fiber trampoline)` cWBTC 通道 |
 | `CCH_FIBER_SWAP_RELAY_SMOKE_ENABLED` | relay workflow step 中为 `1` | 明确启用 relay-LND live test |
 | `CCH_FIBER_SWAP_RELAY_LND_CONTAINER` | `lnd-c` | relay 测试使用的本地付款/收款 LND 容器 |
 | `CCH_FIBER_SWAP_RELAY_GOSSIP_LND_CONTAINER` | direct LND 容器（默认 `lnd-d`） | 查询新 relay 公告的辅助节点；空值禁用辅助查询。设置自定义 `CCH_FIBER_SWAP_LND_D_LNCLI_PREFIX` 时只查询该前缀对应节点，避免误当作独立来源 |
@@ -318,7 +318,7 @@ CCH_FIBER_SWAP_LND_D_PUBKEY=027431fbdbbc67df1ed0cf30568fe8ab04ef2fbff296ebcc0c82
 CCH_FIBER_SWAP_LND_REMOTE_PUBKEY=03c7796e27b079b25ea5c9f02dbb289ab1720248ecdd25dceed7cd489f2fe6290d \
 CCH_FIBER_SWAP_LND_CHANNEL_POINT=70fdfd0dd7960b1b7ca1f562ae031b3a37925fa957eb97c97536f82ed5f37c35:1 \
 CCH_FIBER_SWAP_BOTTLE_PUBKEY=02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71 \
-CCH_FIBER_SWAP_FIBER_CHANNEL_ID=0x4b6513e2d1ad8341366d3b0733f00306aee7e2db21e669a30aba5d33a1ed5536 \
+CCH_FIBER_SWAP_FIBER_CHANNEL_ID=0x27415e31cc73df8d60bfe6dcc39327e09e55dd21e7ca2c6422f4b592612582c4 \
 python -m pytest -vv -s \
   tests/test_fiber_swap_daily_smoke.py::test_fiber_swap_bidirectional
 
@@ -338,7 +338,7 @@ CCH_FIBER_SWAP_LND_DIR=/data/.lnd \
 CCH_FIBER_SWAP_LND_NETWORK=testnet \
 CCH_FIBER_SWAP_LND_REMOTE_PUBKEY=03c7796e27b079b25ea5c9f02dbb289ab1720248ecdd25dceed7cd489f2fe6290d \
 CCH_FIBER_SWAP_BOTTLE_PUBKEY=02b6d4e3ab86a2ca2fad6fae0ecb2e1e559e0b911939872a90abdda6d20302be71 \
-CCH_FIBER_SWAP_FIBER_CHANNEL_ID=0x4b6513e2d1ad8341366d3b0733f00306aee7e2db21e669a30aba5d33a1ed5536 \
+CCH_FIBER_SWAP_FIBER_CHANNEL_ID=0x27415e31cc73df8d60bfe6dcc39327e09e55dd21e7ca2c6422f4b592612582c4 \
 CCH_FIBER_SWAP_RELAY_LND_CONTAINER=lnd-c \
 CCH_FIBER_SWAP_RELAY_NODE_PUBKEY=03676dd479c6c5422bdcec4691f42f1a6c6b386519b431542e03f31e773d570a41 \
 CCH_FIBER_SWAP_RELAY_CHANNEL_POINT=0cedcc728ba1a51582c6650fc14f1a862912ee4ea400a94049c83326b7e5408e:1 \
@@ -428,6 +428,14 @@ write("cch");
 备份并升级节点，确认两台节点健康后再修改预期版本。`scripts/update_fnn.sh` 只供
 这类人工操作使用；release 升级必须显式提供 `CCH_SMOKE_FNN_RELEASE_TAG`，
 不再自动挑选最新发布包。
+
+GitHub 报告和 Discord 消息统一使用英语。报告按实测版本和 commit 查询 GitHub。
+两者与官方发布标签一致时显示 release 链接，有更新的正式版时在同一行补充 latest
+链接。GitHub 查询暂时不可用时，已记录的发布标签和 commit 仍可用于生成链接。
+其他构建显示实测版本和短 commit，查到对应的 PR 时附上链接。GitHub 查询仅用于报告。
+
+版本检查失败时，标题显示 **Fiber version mismatch**，并列出预期版本、不匹配组件
+的实际版本，以及支付场景是否尚未运行。完整节点、RPC 和 CLI 版本保留在校验日志里。
 
 ## 验证内容
 

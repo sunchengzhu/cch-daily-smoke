@@ -131,7 +131,7 @@ def test_create_swap_order_recovers_ambiguous_post_by_payment_hash(
     def fake_api_json(_config, method, path, payload=None):
         calls.append((method, path, payload))
         if method == "POST":
-            raise AssertionError("response lost")
+            raise smoke.FiberSwapRequestError("response lost", outcome_unknown=True)
         return recovered
 
     monkeypatch.setattr(smoke, "api_json", fake_api_json)
@@ -152,15 +152,18 @@ def test_create_swap_order_recovers_ambiguous_post_by_payment_hash(
 def test_create_swap_order_preserves_post_error_when_reconciliation_fails(
     monkeypatch,
 ):
+    post_error = smoke.FiberSwapRequestError("original POST error", outcome_unknown=True)
+
     def fake_api_json(_config, method, _path, _payload=None):
         if method == "POST":
-            raise AssertionError("original POST error")
-        raise AssertionError("order not found")
+            raise post_error
+        raise smoke.FiberSwapRequestError("order not found", outcome_unknown=False)
 
     monkeypatch.setattr(smoke, "api_json", fake_api_json)
 
-    with pytest.raises(AssertionError, match="original POST error"):
+    with pytest.raises(smoke.FiberSwapRequestError) as caught:
         create_swap_order(SimpleNamespace(), "/swap", {}, "0xabc")
+    assert caught.value is post_error
 
 
 def test_validate_new_order_binds_invoice_direction_network_and_status():

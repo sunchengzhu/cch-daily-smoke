@@ -160,8 +160,8 @@ def test_active_channel_needs_no_recovery(monkeypatch):
 
 
 def test_reconnect_never_bypasses_original_channel_check(monkeypatch):
-    config = SimpleNamespace(lnd_d_pubkey="local")
-    monkeypatch.setattr(relay, "fiber_swap_lncli_json", lambda *_: {
+    config = SimpleNamespace(lnd_d_pubkey="local", wait_timeout=5, command_timeout=1)
+    monkeypatch.setattr(relay, "fiber_swap_lncli_json", lambda *_, **_kwargs: {
         "identity_pubkey": "local", "synced_to_chain": True, "synced_to_graph": True,
     })
     monkeypatch.setattr(relay, "fiber_swap_fnn", lambda *_: {})

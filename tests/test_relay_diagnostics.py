@@ -15,12 +15,14 @@ SECOND_SCID = "5637388530143199233"
 @pytest.fixture
 def config():
     return SimpleNamespace(
+        lnd_container="lnd-c",
         lnd_d_pubkey="local-pubkey",
         relay_lnd_pubkey=relay.DEFAULT_RELAY_LND_PUBKEY,
         fiber_swap_lnd_pubkey="fiberswap-pubkey",
         lnd_channel_point=relay.DEFAULT_RELAY_CHANNEL_POINT,
         relay_to_fiber_swap_scid=SECOND_SCID,
         lnd_network="testnet",
+        command_timeout=1,
         wait_timeout=0.01,
     )
 
@@ -96,6 +98,81 @@ def test_entry_validates_second_hop_independently_before_payment(monkeypatch, co
     assert caught.value is stopped
     assert (["getchaninfo", SECOND_SCID], None) in calls
     assert not any(args == ["getchaninfo", FIRST_SCID] for args, _ in calls)
+
+
+def test_sync_preflight_waits_for_both_flags_before_advancing(monkeypatch, config):
+    config.wait_timeout = 6
+    states = iter([(False, True), (True, False), (True, True)])
+    calls = []
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def getinfo(_config, args, timeout):
+        assert args == ["getinfo"]
+        calls.append((elapsed, timeout))
+        chain_synced, graph_synced = next(states)
+        return {
+            "identity_pubkey": config.lnd_d_pubkey,
+            "synced_to_chain": chain_synced,
+            "synced_to_graph": graph_synced,
+        }
+
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(relay, "fiber_swap_lncli_json", getinfo)
+    next_preflight = AssertionError("continue to Fiber preflight")
+
+    def fiber_preflight(_config, args):
+        assert args == ["info"]
+        assert calls == [(0, 1), (2, 1), (4, 1)]
+        raise next_preflight
+
+    monkeypatch.setattr(relay, "fiber_swap_fnn", fiber_preflight)
+    with pytest.raises(AssertionError) as caught:
+        relay._run_relay_smoke(config, 0)
+    assert caught.value is next_preflight
+
+
+def test_sync_preflight_timeout_fails_before_any_payment(monkeypatch, config):
+    config.wait_timeout = 5
+    config.command_timeout = 3
+    values = snapshots(config, active=True, connected=True)
+    values["getinfo"].update(synced_to_chain=False, block_height=42)
+    calls = install_probes(monkeypatch, values)
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(relay, "fiber_swap_fnn", lambda *_: pytest.fail("preflight must stop"))
+    monkeypatch.setattr(relay, "run_relay_flow_1_btc_to_cwbtc", lambda *_: pytest.fail("must not pay"))
+
+    with pytest.raises(EnvironmentUnavailable, match="lnd-c did not sync") as caught:
+        relay._run_relay_smoke(config, 0)
+
+    assert elapsed == 5
+    assert calls == [(["getinfo"], 3), (["getinfo"], 3), (["getinfo"], 1)]
+    assert caught.value.smoke_phase == "preflight.local-lnd"
+    assert classify_failure(caught.value) == "environment-unavailable"
+    diagnostic = relay.collect_relay_failure_diagnostic(config, caught.value)
+    assert "synced_to_chain=False, synced_to_graph=True, block_height=42" in diagnostic["summary"]
+    assert "lnd-c getinfo" in diagnostic["next_action"]
+
+
+def test_sync_preflight_fails_fast_on_unexpected_identity(monkeypatch, config):
+    values = snapshots(config)
+    values["getinfo"].update(identity_pubkey="different", synced_to_chain=False)
+    calls = install_probes(monkeypatch, values)
+    monkeypatch.setattr(relay, "time", SimpleNamespace(monotonic=lambda: 0))
+
+    with pytest.raises(AssertionError, match="lnd-c identity mismatch"):
+        relay._run_relay_smoke(config, 0)
+
+    assert calls == [(["getinfo"], config.wait_timeout)]
 
 
 def test_first_hop_failure_still_probes_second_hop_and_addresses(monkeypatch, config):
