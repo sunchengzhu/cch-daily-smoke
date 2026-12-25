@@ -100,6 +100,145 @@ def test_entry_validates_second_hop_independently_before_payment(monkeypatch, co
     assert not any(args == ["getchaninfo", FIRST_SCID] for args, _ in calls)
 
 
+def test_entry_continues_to_flow1_when_reverse_second_hop_policy_is_disabled(
+    monkeypatch, capsys, config
+):
+    values = snapshots(config, active=True, connected=True)
+    # In snapshots(), node1_pub is FiberSwap and node2_pub is relay.
+    values["getchaninfo"]["node1_policy"]["disabled"] = True
+    values["getchaninfo"]["node1_policy"]["last_update"] = 1798115717
+    install_probes(monkeypatch, values)
+    monkeypatch.setattr(relay, "fiber_swap_fnn", lambda *_args: {})
+    monkeypatch.setattr(relay, "wait_fiber_channel_quiescent", lambda *_args: None)
+    for name in ("print_asset_convention", "print_fiber_swap_topology_key", "print_relay_topology_key"):
+        monkeypatch.setattr(relay, name, lambda *_args: None)
+    stopped = AssertionError("reached flow1 despite stale reverse gossip")
+
+    def flow1(_config, second_scid):
+        assert second_scid == SECOND_SCID
+        raise stopped
+
+    monkeypatch.setattr(relay, "run_relay_flow_1_btc_to_cwbtc", flow1)
+    with pytest.raises(AssertionError) as caught:
+        relay._run_relay_smoke(config, 0)
+    assert caught.value is stopped
+    assert "WARNING:" in capsys.readouterr().out
+    diagnostic = relay.collect_relay_failure_diagnostic(config, caught.value)
+    assert diagnostic["scope"] == "swap-flow"
+    assert "FiberSwap disabled=true" in diagnostic["evidence"][0]
+    assert "relay disabled=false" in diagnostic["evidence"][0]
+    assert "last_update=1798115717" in "\n".join(diagnostic["evidence"])
+
+
+def test_entry_aborts_before_flow1_when_forward_second_hop_policy_is_disabled(
+    monkeypatch, config
+):
+    values = snapshots(config, active=True, connected=True)
+    # In snapshots(), node2_pub is relay (forward direction).
+    values["getchaninfo"]["node2_policy"]["disabled"] = True
+    install_probes(monkeypatch, values)
+    monkeypatch.setattr(relay, "fiber_swap_fnn", lambda *_args: {})
+    monkeypatch.setattr(relay, "wait_fiber_channel_quiescent", lambda *_args: None)
+    monkeypatch.setattr(
+        relay,
+        "run_relay_flow_1_btc_to_cwbtc",
+        lambda *_args: pytest.fail("must not enter flow1 when forward policy is disabled"),
+    )
+
+    with pytest.raises(AssertionError, match="disabled node2_policy") as caught:
+        relay._run_relay_smoke(config, 0)
+    assert caught.value.smoke_phase == "preflight.relay-fiberswap-link"
+    diagnostic = relay.collect_relay_failure_diagnostic(config, caught.value)
+    assert diagnostic["scope"] == "relay-fiberswap-link"
+    assert diagnostic["summary"] == "Second-hop graph policy is disabled by relay."
+
+
+def test_preflight_failure_with_only_reverse_disabled_preserves_original_error(
+    monkeypatch, config
+):
+    values = snapshots(config, active=True, connected=True)
+    # node1_pub is FiberSwap (reverse), node2_pub is relay (forward).
+    values["getchaninfo"]["node1_policy"]["disabled"] = True
+
+    # Case 1: forward policy missing while reverse is disabled.
+    values["getchaninfo"]["node2_policy"] = None
+    install_probes(monkeypatch, values)
+    error = phase_error(
+        "preflight.relay-fiberswap-link",
+        "configured public relay channel has no node2_policy (relay → FiberSwap)",
+    )
+    diagnostic = relay.collect_relay_failure_diagnostic(config, error)
+    assert diagnostic["scope"] == "relay-fiberswap-link"
+    assert "no node2_policy" in diagnostic["summary"]
+    assert "disabled by FiberSwap" not in diagnostic["summary"]
+    assert "relay disabled=unknown" in diagnostic["evidence"][0]
+    assert "FiberSwap disabled=true" in diagnostic["evidence"][0]
+
+    # Case 2: transient preflight failure (e.g. getchaninfo timeout) while reverse
+    # gossip is stale disabled and forward policy is enabled in the later probe.
+    values["getchaninfo"]["node2_policy"] = {"disabled": False}
+    install_probes(monkeypatch, values)
+    transient_error = phase_error(
+        "preflight.relay-fiberswap-link",
+        "local LND cannot resolve SCID: command timed out",
+    )
+    diagnostic = relay.collect_relay_failure_diagnostic(config, transient_error)
+    assert diagnostic["scope"] == "relay-fiberswap-link"
+    assert "command timed out" in diagnostic["summary"]
+    assert "disabled by FiberSwap" not in diagnostic["summary"]
+    assert "relay disabled=false" in diagnostic["evidence"][0]
+    assert "FiberSwap disabled=true" in diagnostic["evidence"][0]
+
+
+def test_flow2_settlement_failure_keeps_reverse_disabled_graph_evidence(
+    monkeypatch, config
+):
+    values = snapshots(config, active=True, connected=True)
+    values["getchaninfo"]["node1_policy"]["disabled"] = True
+    values["getchaninfo"]["node1_policy"]["last_update"] = 1798115717
+    install_probes(monkeypatch, values)
+    monkeypatch.setattr(
+        relay,
+        "build_fiber_swap_failure_diagnostic",
+        lambda *_args: {
+            "scope": "fiberswap-order",
+            "phase": "flow2 / flow2-settlement",
+            "summary": "FiberSwap order failed on outgoing BTC payment.",
+            "evidence": ["Order status=Failed"],
+        },
+    )
+
+    try:
+        with failure_phase("flow2"):
+            with failure_phase("flow2-settlement"):
+                raise AssertionError("order failed")
+    except AssertionError as error:
+        diagnostic = relay.collect_relay_failure_diagnostic(config, error)
+
+    assert diagnostic["scope"] == "fiberswap-order"
+    assert "FiberSwap disabled=true" in diagnostic["evidence"][0]
+    assert "relay disabled=false" in diagnostic["evidence"][0]
+    assert diagnostic["evidence"][1] == "Order status=Failed"
+    assert "last_update=1798115717" in "\n".join(diagnostic["evidence"])
+
+
+def test_duplicate_second_hop_endpoints_report_graph_identity_mismatch(
+    monkeypatch, config
+):
+    values = snapshots(config, active=True, connected=True)
+    config.fiber_swap_lnd_pubkey = config.relay_lnd_pubkey
+    values["getchaninfo"]["node1_pub"] = config.relay_lnd_pubkey
+    values["getchaninfo"]["node2_pub"] = config.relay_lnd_pubkey
+    install_probes(monkeypatch, values)
+
+    diagnostic = relay.collect_relay_failure_diagnostic(
+        config, phase_error("preflight.relay-fiberswap-link")
+    )
+    assert diagnostic["scope"] == "configuration"
+    assert "unexpected channel endpoints" in diagnostic["summary"]
+    assert "graph identity mismatch" in diagnostic["evidence"][0]
+
+
 def test_sync_preflight_waits_for_both_flags_before_advancing(monkeypatch, config):
     config.wait_timeout = 6
     states = iter([(False, True), (True, False), (True, True)])
@@ -207,22 +346,38 @@ def test_first_hop_failure_still_probes_second_hop_and_addresses(monkeypatch, co
     assert all(timeout == 5 for _args, timeout in calls)
 
 
-@pytest.mark.parametrize("side,owner", [("node1", "FiberSwap"), ("node2", "relay")])
-def test_disabled_policy_is_attributed_to_its_endpoint(monkeypatch, config, side, owner):
+@pytest.mark.parametrize(
+    "relay_side,fiberswap_disabled,expected_owners",
+    [
+        ("node2", False, "relay"),
+        ("node1", False, "relay"),
+        ("node2", True, "FiberSwap and relay"),
+    ],
+)
+def test_disabled_forward_policy_is_attributed_to_its_endpoints(
+    monkeypatch, config, relay_side, fiberswap_disabled, expected_owners
+):
     values = snapshots(config, active=True, connected=True)
-    values["getchaninfo"][f"{side}_policy"]["disabled"] = True
+    if relay_side == "node1":
+        values["getchaninfo"]["node1_pub"] = config.relay_lnd_pubkey
+        values["getchaninfo"]["node2_pub"] = config.fiber_swap_lnd_pubkey
+        fiberswap_side = "node2"
+    else:
+        fiberswap_side = "node1"
+    values["getchaninfo"][f"{relay_side}_policy"]["disabled"] = True
+    values["getchaninfo"][f"{fiberswap_side}_policy"]["disabled"] = fiberswap_disabled
     install_probes(monkeypatch, values)
 
     diagnostic = relay.collect_relay_failure_diagnostic(
         config, phase_error("preflight.relay-fiberswap-link")
     )
 
-    assert diagnostic["summary"] == f"Second-hop graph policy is disabled by {owner}."
-    assert f"{owner} disabled=true" in "\n".join(diagnostic["evidence"])
+    assert diagnostic["summary"] == f"Second-hop graph policy is disabled by {expected_owners}."
+    assert "relay disabled=true" in "\n".join(diagnostic["evidence"])
     assert "does not prove an API fault" in diagnostic["next_action"]
-    assert f"announced by {owner}" in diagnostic["fiberswap_assessment"]
+    assert f"announced by {expected_owners}" in diagnostic["fiberswap_assessment"]
     assert "does not prove a FiberSwap API fault" in diagnostic["fiberswap_assessment"]
-    assert f"{owner} disabled=true" in diagnostic["evidence"][0]
+    assert "relay disabled=true" in diagnostic["evidence"][0]
     assert len(diagnostic["evidence"][0]) <= 180
 
 

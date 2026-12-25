@@ -63,8 +63,8 @@ def test_offline_first_hop_reports_both_hop_evidence_and_action():
     assert "no product assertion" not in summary
 
 
-@pytest.mark.parametrize("fiberswap_disabled", [False, True])
-def test_real_relay_collector_keeps_both_hops_in_compact_notification(monkeypatch, fiberswap_disabled):
+@pytest.mark.parametrize("relay_disabled", [False, True])
+def test_real_relay_collector_keeps_both_hops_in_compact_notification(monkeypatch, relay_disabled):
     import test_fiber_swap_relay_daily_smoke as relay
     from test_relay_diagnostics import install_probes, phase_error, snapshots
 
@@ -75,19 +75,19 @@ def test_real_relay_collector_keeps_both_hops_in_compact_notification(monkeypatc
         lnd_channel_point=relay.DEFAULT_RELAY_CHANNEL_POINT,
         relay_to_fiber_swap_scid="5637388530143199233",
     )
-    values = snapshots(config, active=fiberswap_disabled, connected=fiberswap_disabled)
-    values["getchaninfo"]["node1_policy"]["disabled"] = fiberswap_disabled
+    values = snapshots(config, active=relay_disabled, connected=relay_disabled)
+    values["getchaninfo"]["node2_policy"]["disabled"] = relay_disabled
     install_probes(monkeypatch, values)
-    stage = "preflight.relay-fiberswap-link" if fiberswap_disabled else "preflight.local-relay-link"
+    stage = "preflight.relay-fiberswap-link" if relay_disabled else "preflight.local-relay-link"
     diagnosis = relay.collect_relay_failure_diagnostic(config, phase_error(stage))
     _, payload, _ = render(failure_env(diagnosis))
     compact = fields_by_name(payload)["Failure diagnosis"]
 
-    assert f"active={str(fiberswap_disabled).lower()}" in compact
-    assert f"FiberSwap disabled={str(fiberswap_disabled).lower()}" in compact
-    assert "relay disabled=false" in compact
-    if fiberswap_disabled:
-        assert "disabled by FiberSwap" in compact
+    assert f"active={str(relay_disabled).lower()}" in compact
+    assert f"relay disabled={str(relay_disabled).lower()}" in compact
+    assert "FiberSwap disabled=false" in compact
+    if relay_disabled:
+        assert "disabled by relay" in compact
     else:
         assert "peer=absent" in compact
         assert "FiberSwap operations" in compact
