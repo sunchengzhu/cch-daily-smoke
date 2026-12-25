@@ -203,8 +203,10 @@ FiberSwap live test 还要求 runner 能通过 HTTPS 访问
 - self-hosted runner 可以访问本机 Fiber RPC、Docker 中的 `lnd-d`，以及外部
   FiberSwap HTTPS API。
 - relay-LND 变体还要求 runner 能执行 Docker 中的 `lnd-c`；
-  `lnd-c ↔ relay LND` 通道必须 active 且两端都有可用余额，relay LND 与
-  FiberSwap CCH LND 的公有通道必须在图中启用。
+  `lnd-c ↔ relay LND` 通道必须 active 且两端都有可用余额，第二跳
+  `relay LND → FiberSwap CCH LND` 方向必须在本地图中启用（反向
+  `FiberSwap → relay` 若在本地 gossip 中缺失或为 `disabled`，预检仅打印
+  告警并继续以真实 FLOW 1/FLOW 2 支付验证，避免被陈旧反向 gossip 误拦截）。
 
 cWBTC:
 

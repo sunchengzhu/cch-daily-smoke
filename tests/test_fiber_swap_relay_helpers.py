@@ -370,8 +370,8 @@ def test_private_relay_invoice_uses_24_hour_expiry_and_relay_route_hint(
     assert "--private" in calls[0]
 
 
-def test_public_relay_channel_requires_expected_endpoints_and_enabled_policies(
-    monkeypatch,
+def test_public_relay_channel_requires_expected_endpoints_and_forward_policy(
+    monkeypatch, capsys
 ):
     calls = []
     channel = {
@@ -394,9 +394,149 @@ def test_public_relay_channel_requires_expected_endpoints_and_enabled_policies(
 
     assert validate_relay_to_fiber_swap_channel(config, RELAY_SCID) == channel
     assert calls == [["getchaninfo", DEFAULT_RELAY_TO_FIBER_SWAP_SCID]]
+    assert capsys.readouterr().out == ""
 
     channel["node1_policy"]["disabled"] = True
     with pytest.raises(AssertionError, match="disabled node1_policy"):
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+
+
+@pytest.mark.parametrize(
+    "node1_pub,node2_pub,forward_side,reverse_side",
+    [
+        (
+            DEFAULT_RELAY_LND_PUBKEY,
+            DEFAULT_FIBER_SWAP_LND_PUBKEY,
+            "node1_policy",
+            "node2_policy",
+        ),
+        (
+            DEFAULT_FIBER_SWAP_LND_PUBKEY,
+            DEFAULT_RELAY_LND_PUBKEY,
+            "node2_policy",
+            "node1_policy",
+        ),
+    ],
+)
+def test_public_relay_channel_enforces_forward_and_warns_on_reverse_policy(
+    monkeypatch, capsys, node1_pub, node2_pub, forward_side, reverse_side
+):
+    config = SimpleNamespace(
+        relay_to_fiber_swap_scid=DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        relay_lnd_pubkey=DEFAULT_RELAY_LND_PUBKEY,
+        fiber_swap_lnd_pubkey=DEFAULT_FIBER_SWAP_LND_PUBKEY,
+    )
+
+    # Stale disabled reverse policy (FiberSwap → relay) warns but does not abort preflight.
+    channel_reverse_disabled = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        forward_side: {"disabled": False},
+        reverse_side: {"disabled": True, "last_update": 1798115717},
+    }
+    monkeypatch.setattr(
+        relay, "fiber_swap_lncli_json", lambda *_args: channel_reverse_disabled
+    )
+    assert (
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+        == channel_reverse_disabled
+    )
+    out = capsys.readouterr().out
+    assert "WARNING:" in out
+    assert reverse_side in out
+    assert "FiberSwap → relay" in out
+    assert "1798115717" in out
+    assert RELAY_SCID in out
+
+    # Missing reverse policy (FiberSwap → relay) also warns and continues.
+    channel_reverse_missing = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        forward_side: {"disabled": False},
+        reverse_side: None,
+    }
+    monkeypatch.setattr(
+        relay, "fiber_swap_lncli_json", lambda *_args: channel_reverse_missing
+    )
+    assert (
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+        == channel_reverse_missing
+    )
+    out = capsys.readouterr().out
+    assert "WARNING:" in out
+    assert f"no reverse {reverse_side}" in out
+
+    # Forward policy (relay → FiberSwap) disabled or missing still fails preflight.
+    channel_forward_disabled = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        forward_side: {"disabled": True},
+        reverse_side: {"disabled": False},
+    }
+    monkeypatch.setattr(
+        relay, "fiber_swap_lncli_json", lambda *_args: channel_forward_disabled
+    )
+    with pytest.raises(AssertionError, match=f"disabled {forward_side}"):
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+
+    channel_forward_missing = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        forward_side: None,
+        reverse_side: {"disabled": False},
+    }
+    monkeypatch.setattr(
+        relay, "fiber_swap_lncli_json", lambda *_args: channel_forward_missing
+    )
+    with pytest.raises(AssertionError, match=f"no {forward_side}"):
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+
+    # Both disabled still fails on forward policy without emitting a reverse warning.
+    channel_both_disabled = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        forward_side: {"disabled": True},
+        reverse_side: {"disabled": True, "last_update": 1798115717},
+    }
+    monkeypatch.setattr(
+        relay, "fiber_swap_lncli_json", lambda *_args: channel_both_disabled
+    )
+    with pytest.raises(AssertionError, match=f"disabled {forward_side}"):
+        validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "node1_pub,node2_pub,relay_pub,fiberswap_pub",
+    [
+        ("wrong-pub", DEFAULT_FIBER_SWAP_LND_PUBKEY, DEFAULT_RELAY_LND_PUBKEY, DEFAULT_FIBER_SWAP_LND_PUBKEY),
+        (None, DEFAULT_FIBER_SWAP_LND_PUBKEY, DEFAULT_RELAY_LND_PUBKEY, DEFAULT_FIBER_SWAP_LND_PUBKEY),
+        (DEFAULT_RELAY_LND_PUBKEY, DEFAULT_RELAY_LND_PUBKEY, DEFAULT_RELAY_LND_PUBKEY, DEFAULT_RELAY_LND_PUBKEY),
+    ],
+)
+def test_public_relay_channel_rejects_unexpected_or_duplicate_endpoints(
+    monkeypatch, node1_pub, node2_pub, relay_pub, fiberswap_pub
+):
+    channel = {
+        "channel_id": DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        "node1_pub": node1_pub,
+        "node2_pub": node2_pub,
+        "node1_policy": {"disabled": False},
+        "node2_policy": {"disabled": False},
+    }
+    monkeypatch.setattr(relay, "fiber_swap_lncli_json", lambda *_args: channel)
+    config = SimpleNamespace(
+        relay_to_fiber_swap_scid=DEFAULT_RELAY_TO_FIBER_SWAP_SCID,
+        relay_lnd_pubkey=relay_pub,
+        fiber_swap_lnd_pubkey=fiberswap_pub,
+    )
+
+    with pytest.raises(AssertionError, match="unexpected endpoints"):
         validate_relay_to_fiber_swap_channel(config, RELAY_SCID)
 
 

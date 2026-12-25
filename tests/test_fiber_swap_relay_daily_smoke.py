@@ -309,7 +309,15 @@ def wait_relay_lnd_balance_delta(
 def validate_relay_to_fiber_swap_channel(
     config: RelayFiberSwapSmokeConfig, scid: str
 ):
-    """Validate the independently configured relay-LND/FiberSwap-LND edge."""
+    """Validate the independently configured relay-LND/FiberSwap-LND edge.
+
+    Only the forward direction (relay → FiberSwap) is strictly required to be
+    present and enabled in local LND's public graph, because FLOW 1 routes
+    through that half-edge from local LND. The reverse direction
+    (FiberSwap → relay) is logged as a warning if missing or disabled in local
+    gossip: FLOW 2 originates on FiberSwap's own LND using its local channel
+    state, so stale reverse gossip should not abort before real payment checks.
+    """
 
     try:
         channel = fiber_swap_lncli_json(config, ["getchaninfo", scid])
@@ -320,20 +328,44 @@ def validate_relay_to_fiber_swap_channel(
         ) from exc
     assert str(channel.get("channel_id")) == scid
     endpoints = {channel.get("node1_pub"), channel.get("node2_pub")}
-    assert endpoints == {
+    assert len(endpoints) == 2 and endpoints == {
         config.relay_lnd_pubkey,
         config.fiber_swap_lnd_pubkey,
     }, (
         "configured public relay channel has unexpected endpoints: "
         f"{json.dumps(channel, sort_keys=True)}"
     )
-    for side in ("node1_policy", "node2_policy"):
-        policy = channel.get(side)
-        assert isinstance(policy, dict), (
-            f"configured public relay channel has no {side}: {channel}"
+    if channel.get("node1_pub") == config.relay_lnd_pubkey:
+        forward_side, reverse_side = "node1_policy", "node2_policy"
+    else:
+        forward_side, reverse_side = "node2_policy", "node1_policy"
+
+    forward_policy = channel.get(forward_side)
+    assert isinstance(forward_policy, dict), (
+        f"configured public relay channel has no {forward_side} "
+        f"(relay → FiberSwap): {channel}"
+    )
+    assert forward_policy.get("disabled") is not True, (
+        f"configured public relay channel has disabled {forward_side} "
+        f"(relay → FiberSwap): {channel}"
+    )
+
+    reverse_policy = channel.get(reverse_side)
+    if not isinstance(reverse_policy, dict):
+        print(
+            f"WARNING: local LND graph has no reverse {reverse_side} "
+            f"(FiberSwap → relay) on SCID {scid}; continuing because FLOW 1 "
+            "uses relay → FiberSwap and FLOW 2 routes from FiberSwap's local "
+            "channel state.",
+            flush=True,
         )
-        assert policy.get("disabled") is not True, (
-            f"configured public relay channel has disabled {side}: {channel}"
+    elif reverse_policy.get("disabled") is True:
+        print(
+            f"WARNING: local LND graph reports disabled reverse {reverse_side} "
+            f"(FiberSwap → relay, last_update={reverse_policy.get('last_update')}) "
+            f"on SCID {scid}; continuing because FLOW 1 uses relay → FiberSwap "
+            "and FLOW 2 routes from FiberSwap's local channel state.",
+            flush=True,
         )
     return channel
 
@@ -1207,7 +1239,11 @@ def collect_relay_failure_diagnostic(config, error):
     if edge is not None:
         endpoints = {edge.get("node1_pub"), edge.get("node2_pub")}
         expected = {config.relay_lnd_pubkey, config.fiber_swap_lnd_pubkey}
-        if endpoints != expected or str(edge.get("channel_id")) != config.relay_to_fiber_swap_scid:
+        if (
+            len(endpoints) != 2
+            or endpoints != expected
+            or str(edge.get("channel_id")) != config.relay_to_fiber_swap_scid
+        ):
             second_hop_state = "graph identity mismatch"
             evidence.append(
                 "Second-hop graph identity mismatch: " + _diagnostic_text(json.dumps({
@@ -1232,7 +1268,11 @@ def collect_relay_failure_diagnostic(config, error):
                 owner = "relay" if edge[f"{side}_pub"] == config.relay_lnd_pubkey else "FiberSwap"
                 policy = edge.get(f"{side}_policy")
                 disabled = policy.get("disabled") if isinstance(policy, dict) else None
-                policies.append(f"{owner} disabled={json.dumps(disabled)}")
+                last_update = policy.get("last_update") if isinstance(policy, dict) else None
+                detail = f"{owner} disabled={json.dumps(disabled)}"
+                if last_update is not None:
+                    detail += f" (last_update={last_update})"
+                policies.append(detail)
                 disabled_state = json.dumps(disabled) if isinstance(disabled, bool) else "unknown"
                 compact_policies.append(f"{owner} disabled={disabled_state}")
                 if disabled is True:
@@ -1243,7 +1283,7 @@ def collect_relay_failure_diagnostic(config, error):
                 "endpoints match; " + "; ".join(policies)
                 + "; live connectivity remains unknown."
             )
-            if stage == "preflight.relay-fiberswap-link" and disabled_owners:
+            if stage == "preflight.relay-fiberswap-link" and "relay" in disabled_owners:
                 diagnostic.update(
                     summary="Second-hop graph policy is disabled by "
                     + " and ".join(disabled_owners) + ".",
