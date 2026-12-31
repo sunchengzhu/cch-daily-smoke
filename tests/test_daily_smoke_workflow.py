@@ -123,8 +123,8 @@ def test_daily_workflow_only_verifies_the_installed_fnn():
     assert "scripts/update_fnn.sh" not in workflow
     assert "fiber_allow_prerelease:" not in workflow
     assert "fiber_source:" not in workflow
-    assert "CCH_SMOKE_FNN_EXPECTED_TAG: v0.11.0-rc2" in job
-    assert 'CCH_SMOKE_FNN_EXPECTED_COMMIT: "b6f722f"' in job
+    assert "CCH_SMOKE_FNN_EXPECTED_TAG: v0.11.0-rc3" in job
+    assert 'CCH_SMOKE_FNN_EXPECTED_COMMIT: "6867d81"' in job
     assert job.index("id: verify_fnn") < job.index("id: lnd_liquidity")
     assert 'write_output fnn_package "installed Fiber build $EXPECTED_TAG ($EXPECTED_COMMIT)"' in script
     assert 'write_output fnn_version "$version"' in script
