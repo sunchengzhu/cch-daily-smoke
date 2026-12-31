@@ -15,6 +15,9 @@ from test_daily_smoke_report import complete_env, fields_by_name, github_summary
 RC2_TAG = "v0.11.0-rc2"
 RC2_COMMIT = "b6f722f5a5459f56bc253547a713de69e4443b02"
 RC2_RELEASE_LINK = "[0.11.0-rc2 release](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc2)"
+RC3_TAG = "v0.11.0-rc3"
+RC3_COMMIT = "6867d81a1ef3d0bbcf7ba6c0439ca65bd9d14bd4"
+RC3_RELEASE_LINK = "[0.11.0-rc3 release](https://github.com/nervosnetwork/fiber/releases/tag/v0.11.0-rc3)"
 
 
 def version_env(*, mismatch=True):
@@ -351,6 +354,31 @@ def test_resolve_fiber_version_uses_recorded_rc2_release_only_when_supported(
     env = {**complete_env(), **metadata, "CCH_REPORT_FNN_VERSION": version}
     expected = RC2_RELEASE_LINK if use_recorded else f"`{RC2_TAG} ({observed_commit[:7]})`"
     assert_fiber_version(env, expected)
+
+
+def test_resolve_fiber_version_preserves_recorded_rc3_release_during_api_outage(monkeypatch, tmp_path):
+    destination = tmp_path / "env"
+    version = f"fnn Fiber {RC3_TAG} ({RC3_COMMIT[:7]} 2026-12-28)"
+    monkeypatch.setenv("GITHUB_ENV", str(destination))
+    monkeypatch.setenv("CCH_REPORT_FNN_VERSION", version)
+    repo = "/repos/nervosnetwork/fiber"
+    mock_fiber_api(monkeypatch, {
+        f"{repo}/releases/tags/{RC3_TAG}": 403,
+        f"{repo}/commits/refs/tags/{RC3_TAG}": 403,
+        f"{repo}/releases/latest": 403,
+    })
+
+    report.main(["--resolve-fiber-version"])
+
+    metadata = dict(line.split("=", 1) for line in destination.read_text().splitlines())
+    assert metadata == {
+        "CCH_REPORT_FNN_RELEASE_TAG": RC3_TAG,
+        "CCH_REPORT_FNN_RELEASE_COMMIT": RC3_COMMIT,
+        "CCH_REPORT_FNN_PR_NUMBER": "",
+        "CCH_REPORT_FNN_LATEST_TAG": "",
+    }
+    env = {**complete_env(), **metadata, "CCH_REPORT_FNN_VERSION": version}
+    assert_fiber_version(env, RC3_RELEASE_LINK)
 
 
 def test_version_field_preserves_discord_limits():

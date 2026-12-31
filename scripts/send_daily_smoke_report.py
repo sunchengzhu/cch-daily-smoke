@@ -33,6 +33,7 @@ FIBER_PULL_BASE = "https://github.com/nervosnetwork/fiber/pull/"
 # Published releases verified against their tag refs, for use during API outages.
 VERIFIED_FIBER_RELEASE_COMMITS = {
     "v0.11.0-rc2": "b6f722f5a5459f56bc253547a713de69e4443b02",
+    "v0.11.0-rc3": "6867d81a1ef3d0bbcf7ba6c0439ca65bd9d14bd4",
 }
 FIBER_VERSION = re.compile(
     r"(?:fnn Fiber )?v?(?P<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)"
